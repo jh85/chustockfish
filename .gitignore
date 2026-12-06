@@ -1,0 +1,21 @@
+# Compiled binaries & build artifacts
+chustockfish
+chustockfish-gen
+chustockfish-datagen
+chustockfish-lab
+chustockfish-tests
+*.o
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local datasets, checkpoints, and large trained networks
+data/
+models/
+*.pt
+*.npz
+*.nnue
+!tests/fixtures/*.nnue
