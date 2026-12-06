@@ -19,7 +19,8 @@ void Network::load(const std::string& path) {
     return b[0] + 256 * b[1];
   };
   std::string version(magic, 8);
-  if (version == "CHUNN008") {
+  if (version == "CHUNN008" || version == "CHUNN009") {
+    const bool isV9 = (version == "CHUNN009");
     auto readI32 = [&] {
       unsigned char b[4];
       if (!in.read(reinterpret_cast<char*>(b), 4)) throw std::runtime_error("truncated NNUE");
@@ -33,6 +34,7 @@ void Network::load(const std::string& path) {
     const int loadedBase = readU16();
     const int loadedL1 = readU16();
     const int loadedL2 = readU16();
+    const int loadedStacks = isV9 ? readU16() : 1;
     const int qa = readU16();
     const int qw = readU16();
     const int psqtScale = readU16();
@@ -41,38 +43,44 @@ void Network::load(const std::string& path) {
                  && loadedBase == DualBaseFeatures
                  && loadedL1 >= 1 && loadedL1 <= 32
                  && loadedL2 >= 1 && loadedL2 <= 32
+                 && (loadedStacks == 1 || loadedStacks == 4 || loadedStacks == 8)
                  && qa == 256 && qw == 64 && psqtScale == 256;
-    if (!ok) throw std::runtime_error("unsupported CHUNN008 dimensions or scales");
+    if (!ok) throw std::runtime_error("unsupported CHUNN008/009 dimensions or scales");
     const size_t totalRows = size_t(loadedBuckets) * size_t(loadedBase);
     std::vector<int16_t> loadedFt(totalRows * size_t(loadedHalf));
     if (!in.read(reinterpret_cast<char*>(loadedFt.data()), std::streamsize(loadedFt.size() * 2)))
-      throw std::runtime_error("truncated CHUNN008 ftWeights");
+      throw std::runtime_error("truncated CHUNN008/009 ftWeights");
     std::array<int16_t, HalfWide> loadedFtBias{};
     if (!in.read(reinterpret_cast<char*>(loadedFtBias.data()), std::streamsize(loadedHalf * 2)))
-      throw std::runtime_error("truncated CHUNN008 ftBias");
+      throw std::runtime_error("truncated CHUNN008/009 ftBias");
     std::vector<int32_t> loadedPsqt(totalRows);
     if (!in.read(reinterpret_cast<char*>(loadedPsqt.data()), std::streamsize(totalRows * 4)))
-      throw std::runtime_error("truncated CHUNN008 ftPsqt");
-    std::vector<int8_t> loadedL1W(size_t(loadedL1) * size_t(2 * loadedHalf));
-    if (!in.read(reinterpret_cast<char*>(loadedL1W.data()), std::streamsize(loadedL1W.size())))
-      throw std::runtime_error("truncated CHUNN008 l1Weights");
-    std::vector<int32_t> loadedL1B(loadedL1);
-    for (auto& b : loadedL1B) b = readI32();
-    std::vector<int8_t> loadedL2W(size_t(loadedL2) * size_t(loadedL1));
-    if (!in.read(reinterpret_cast<char*>(loadedL2W.data()), std::streamsize(loadedL2W.size())))
-      throw std::runtime_error("truncated CHUNN008 l2Weights");
-    std::vector<int32_t> loadedL2B(loadedL2);
-    for (auto& b : loadedL2B) b = readI32();
-    std::vector<int16_t> loadedOutW(loadedL2);
-    if (!in.read(reinterpret_cast<char*>(loadedOutW.data()), std::streamsize(loadedL2 * 2)))
-      throw std::runtime_error("truncated CHUNN008 outWeights");
-    const int32_t loadedOutB = readI32();
-    if (in.peek() != EOF) throw std::runtime_error("unexpected CHUNN008 payload");
+      throw std::runtime_error("truncated CHUNN008/009 ftPsqt");
+    const size_t sL1W = size_t(loadedL1) * size_t(2 * loadedHalf);
+    const size_t sL2W = size_t(loadedL2) * size_t(loadedL1);
+    std::vector<int8_t> loadedL1W(size_t(loadedStacks) * sL1W);
+    std::vector<int32_t> loadedL1B(size_t(loadedStacks) * size_t(loadedL1));
+    std::vector<int8_t> loadedL2W(size_t(loadedStacks) * sL2W);
+    std::vector<int32_t> loadedL2B(size_t(loadedStacks) * size_t(loadedL2));
+    std::vector<int16_t> loadedOutW(size_t(loadedStacks) * size_t(loadedL2));
+    std::vector<int32_t> loadedOutB(static_cast<size_t>(loadedStacks));
+    for (int st = 0; st < loadedStacks; ++st) {
+      if (!in.read(reinterpret_cast<char*>(loadedL1W.data() + size_t(st) * sL1W), std::streamsize(sL1W)))
+        throw std::runtime_error("truncated CHUNN008/009 l1Weights");
+      for (int i = 0; i < loadedL1; ++i) loadedL1B[size_t(st) * loadedL1 + i] = readI32();
+      if (!in.read(reinterpret_cast<char*>(loadedL2W.data() + size_t(st) * sL2W), std::streamsize(sL2W)))
+        throw std::runtime_error("truncated CHUNN008/009 l2Weights");
+      for (int i = 0; i < loadedL2; ++i) loadedL2B[size_t(st) * loadedL2 + i] = readI32();
+      if (!in.read(reinterpret_cast<char*>(loadedOutW.data() + size_t(st) * loadedL2), std::streamsize(loadedL2 * 2)))
+        throw std::runtime_error("truncated CHUNN008/009 outWeights");
+      loadedOutB[st] = readI32();
+    }
+    if (in.peek() != EOF) throw std::runtime_error("unexpected CHUNN008/009 payload");
     for (int16_t w : loadedFt)
-      if (w < -320 || w > 320) throw std::runtime_error("CHUNN008 ftWeight exceeds int16 accumulator bound");
+      if (w < -320 || w > 320) throw std::runtime_error("CHUNN008/009 ftWeight exceeds int16 accumulator bound");
     for (int i = 0; i < loadedHalf; ++i)
       if (loadedFtBias[i] < -512 || loadedFtBias[i] > 512)
-        throw std::runtime_error("CHUNN008 ftBias exceeds int16 accumulator bound");
+        throw std::runtime_error("CHUNN008/009 ftBias exceeds int16 accumulator bound");
     weights.clear();
     mixWeights.clear();
     stackWeights.clear();
@@ -88,6 +96,7 @@ void Network::load(const std::string& path) {
     kingBuckets = loadedBuckets;
     dualL1 = loadedL1;
     dualL2 = loadedL2;
+    layerStacks = loadedStacks;
     ftWeights = std::move(loadedFt);
     ftBias = loadedFtBias;
     ftPsqt = std::move(loadedPsqt);
@@ -96,7 +105,7 @@ void Network::load(const std::string& path) {
     dualL2Weights = std::move(loadedL2W);
     dualL2Bias = std::move(loadedL2B);
     dualOutWeights = std::move(loadedOutW);
-    dualOutBias = loadedOutB;
+    dualOutBias = std::move(loadedOutB);
     return;
   }
   const bool distance = version == "CHUNN004";
@@ -192,6 +201,7 @@ void Network::load(const std::string& path) {
   kingBuckets = 1;
   dualL1 = 0;
   dualL2 = 0;
+  layerStacks = 1;
   ftWeights.clear();
   ftPsqt.clear();
   width = loadedWidth;
@@ -467,6 +477,7 @@ void State::piece(int sq, uint8_t pc, int sign) {
   balance += sign * signedValue(pc, sq, advance);
   royals[c] += sign * isRoyal(r);
   live[c] += sign * !((r == Pawn || r == Lance) && sqY(sq) == backrankY(c));
+  totalPieces += sign;
   if (net) {
     if (net->lionRoyalDistance && (isLion(r) || isRoyal(r))) updateLionRoyal(sq, r, c, sign);
     if (c == Gote) { sign = -sign; sq = flipSquare(sq); }
@@ -504,6 +515,7 @@ static void undoScalarPiece(State& s, int sq, uint8_t pc, int sign) {
   s.balance += sign * signedValue(pc, sq, s.advance);
   s.royals[c] += sign * isRoyal(r);
   s.live[c] += sign * !((r == Pawn || r == Lance) && sqY(sq) == backrankY(c));
+  s.totalPieces += sign;
 }
 static int dualKingBucket(const Position& p, Color persp, int kingBuckets) {
   if (kingBuckets <= 1) return 0;
@@ -657,14 +669,19 @@ static int32_t applyDualFromParentToSCRELU(const Network& net, const int16_t* __
   return psqt;
 }
 template<int H>
-static int scoreDualFromAct(const Network& net, const uint8_t* __restrict__ a0, int32_t psqtDiff) {
+static int scoreDualFromAct(const Network& net, const uint8_t* __restrict__ a0, int32_t psqtDiff, int stackIdx) {
   constexpr int In = 2 * H;
   int32_t a1[32]{};
   const int u1 = net.dualL1;
   const int u2 = net.dualL2;
+  const int8_t* __restrict__ l1Base = net.dualL1Weights.data() + size_t(stackIdx) * size_t(u1) * In;
+  const int32_t* __restrict__ l1Bias = net.dualL1Bias.data() + size_t(stackIdx) * size_t(u1);
+  const int8_t* __restrict__ l2Base = net.dualL2Weights.data() + size_t(stackIdx) * size_t(u2) * u1;
+  const int32_t* __restrict__ l2Bias = net.dualL2Bias.data() + size_t(stackIdx) * size_t(u2);
+  const int16_t* __restrict__ outW = net.dualOutWeights.data() + size_t(stackIdx) * size_t(u2);
   for (int u = 0; u < u1; ++u) {
-    const int8_t* __restrict__ wRow = net.dualL1Weights.data() + size_t(u) * In;
-    int32_t z1 = net.dualL1Bias[u];
+    const int8_t* __restrict__ wRow = l1Base + size_t(u) * In;
+    int32_t z1 = l1Bias[u];
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
     if constexpr (In >= 64 && (In % 64 == 0)) {
       __m512i accv = _mm512_setzero_si512();
@@ -681,26 +698,26 @@ static int scoreDualFromAct(const Network& net, const uint8_t* __restrict__ a0, 
     }
     a1[u] = std::clamp(z1, 0, 128 * 64) >> 6;
   }
-  int64_t total = int64_t(psqtDiff) * 32 + net.dualOutBias;
+  int64_t total = int64_t(psqtDiff) * 32 + net.dualOutBias[stackIdx];
   for (int u = 0; u < u2; ++u) {
-    const int8_t* __restrict__ wRow = net.dualL2Weights.data() + size_t(u) * u1;
-    int32_t z2 = net.dualL2Bias[u];
+    const int8_t* __restrict__ wRow = l2Base + size_t(u) * u1;
+    int32_t z2 = l2Bias[u];
     for (int j = 0; j < u1; ++j) z2 += a1[j] * int32_t(wRow[j]);
     const int32_t a2 = std::clamp(z2, 0, 128 * 64) >> 6;
-    total += int64_t(a2) * int64_t(net.dualOutWeights[u]);
+    total += int64_t(a2) * int64_t(outW[u]);
   }
   return int(std::clamp<int64_t>(total / 8192, -24000, 24000));
 }
-int Network::scoreDual(const int16_t* stmAcc, const int16_t* nstmAcc, int32_t psqtDiff) const {
+int Network::scoreDual(const int16_t* stmAcc, const int16_t* nstmAcc, int32_t psqtDiff, int stackIdx) const {
   alignas(64) uint8_t a0[2 * HalfWide];
   if (halfWidth == NarrowWidth / 2) {
     dualSCRELU<NarrowWidth / 2>(stmAcc, a0);
     dualSCRELU<NarrowWidth / 2>(nstmAcc, a0 + NarrowWidth / 2);
-    return scoreDualFromAct<NarrowWidth / 2>(*this, a0, psqtDiff);
+    return scoreDualFromAct<NarrowWidth / 2>(*this, a0, psqtDiff, stackIdx);
   }
   dualSCRELU<HalfWide>(stmAcc, a0);
   dualSCRELU<HalfWide>(nstmAcc, a0 + HalfWide);
-  return scoreDualFromAct<HalfWide>(*this, a0, psqtDiff);
+  return scoreDualFromAct<HalfWide>(*this, a0, psqtDiff, stackIdx);
 }
 void State::refreshDual(DualAcc& dst, int persp) const {
   const Color c = Color(persp);
@@ -758,6 +775,7 @@ static void batchPiece(FeatureBatch& batch, State& s, int sq, uint8_t pc, int si
   s.balance += sign * signedValue(pc, sq, s.advance);
   s.royals[c] += sign * isRoyal(r);
   s.live[c] += sign * !((r == Pawn || r == Lance) && sqY(sq) == backrankY(c));
+  s.totalPieces += sign;
   const int fsq = c == Gote ? flipSquare(sq) : sq;
   const int fsign = c == Gote ? -sign : sign;
   batch.push(*s.net, r, fsign);
@@ -987,6 +1005,64 @@ void State::undo(const Undo& u) {
   context = u.context;
   start = u.historyStart;
 }
+NullUndo State::makeNull() {
+  NullUndo u{};
+  u.historyStart = start;
+  u.context = context;
+  if (net && !net->dualNet) {
+    if (!net->colorSeparated && !net->lionRoyalDistance && accStack) {
+      FeatureBatch batch;
+      batchFlags(batch, *this, -1);
+      pos.sideToMove = !pos.sideToMove;
+      ++pos.moveNumber;
+      batchFlags(batch, *this, 1);
+      if (accStack->top + 1 >= int(accStack->frames.size()))
+        accStack->frames.resize(accStack->frames.size() * 2);
+      AccFrame& frame = accStack->frames[++accStack->top];
+      batch.toDelta(frame.delta);
+      frame.computed = false;
+      u.pushedAcc = true;
+    } else {
+      flags(-1);
+      pos.sideToMove = !pos.sideToMove;
+      ++pos.moveNumber;
+      flags(1);
+    }
+  } else {
+    key ^= flagKey(pos);
+    pos.sideToMove = !pos.sideToMove;
+    ++pos.moveNumber;
+    key ^= flagKey(pos);
+  }
+  start = history.size();
+  history.push_back(key);
+  context += mix(key);
+  return u;
+}
+void State::undoNull(const NullUndo& u) {
+  if (net && !net->dualNet) {
+    if (u.pushedAcc) {
+      key ^= flagKey(pos);
+      pos.sideToMove = !pos.sideToMove;
+      --pos.moveNumber;
+      key ^= flagKey(pos);
+      --accStack->top;
+    } else {
+      flags(-1);
+      pos.sideToMove = !pos.sideToMove;
+      --pos.moveNumber;
+      flags(1);
+    }
+  } else {
+    key ^= flagKey(pos);
+    pos.sideToMove = !pos.sideToMove;
+    --pos.moveNumber;
+    key ^= flagKey(pos);
+  }
+  history.pop_back();
+  context = u.context;
+  start = u.historyStart;
+}
 StatusResult State::status(bool hasMoves) const {
   if (live[0] < 2 || live[1] < 2 || !royals[pos.sideToMove]) return evaluateStatus(pos);
   if (!hasMoves) return {GameEnd::Stalemate, !pos.sideToMove};
@@ -1006,9 +1082,12 @@ int State::eval(bool leaf) const {
   }
   if (net->dualNet) {
     const int stm = int(pos.sideToMove);
+    const int stackIdx = (net->layerStacks <= 1)
+                             ? 0
+                             : std::clamp((totalPieces - 1) * net->layerStacks / 92, 0, net->layerStacks - 1);
     if (!dualStack) {
       return net->scoreDual(dualAcc.acc[stm].data(), dualAcc.acc[1 - stm].data(),
-                            dualAcc.psqt[stm] - dualAcc.psqt[1 - stm]);
+                            dualAcc.psqt[stm] - dualAcc.psqt[1 - stm], stackIdx);
     }
     const int top = dualStack->top;
     DualAccFrame& cur = dualStack->frames[top];
@@ -1067,8 +1146,8 @@ int State::eval(bool leaf) const {
       }
     }
     const int32_t psqtDiff = psqtVal[stm] - psqtVal[1 - stm];
-    return (H == NarrowWidth / 2) ? scoreDualFromAct<NarrowWidth / 2>(*net, a0, psqtDiff)
-                                  : scoreDualFromAct<HalfWide>(*net, a0, psqtDiff);
+    return (H == NarrowWidth / 2) ? scoreDualFromAct<NarrowWidth / 2>(*net, a0, psqtDiff, stackIdx)
+                                  : scoreDualFromAct<HalfWide>(*net, a0, psqtDiff, stackIdx);
   }
   if (net->colorSeparated && pos.sideToMove == Gote) return net->score(goteAcc);
   const int perspective = pos.sideToMove == Sente ? 1 : -1;

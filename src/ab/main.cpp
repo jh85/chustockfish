@@ -8,25 +8,30 @@
 
 using namespace chu;
 using namespace chu::ab;
+
 namespace {
 int64_t number(const std::vector<std::string>& t, const char* name, int64_t fallback) {
   auto i = std::find(t.begin(), t.end(), name);
   if (i == t.end() || ++i == t.end()) return fallback;
   return std::clamp<int64_t>(std::stoll(*i), 0, INT32_MAX);
 }
-}
+}  // namespace
+
 int main() {
   Position pos;
   std::vector<uint64_t> history;
   std::vector<std::string> previous;
   std::unique_ptr<Network> net;
-  bool valid = false, ended = false, pvs = false, fastQLeaf = false;
-  int qdepth = 3, advance = 2, threads = 1, rootGuardNodes = 0, moveTimeMs = 0;
+  bool valid = false, ended = false, pvs = true, fastQLeaf = false;
+  int qdepth = 6, advance = 2, threads = 1, rootGuardNodes = 0, moveTimeMs = 0, hashMb = 64;
   std::atomic<bool> stop{false};
-  Search search(stop);
+  Search search(stop, size_t(hashMb));
   std::thread worker;
   auto join = [&] {
-    if (worker.joinable()) { stop = true; worker.join(); }
+    if (worker.joinable()) {
+      stop = true;
+      worker.join();
+    }
   };
   for (std::string line; std::getline(std::cin, line);) {
     std::istringstream input(line);
@@ -42,15 +47,17 @@ int main() {
       if (cmd == "usi") {
         std::cout << "id name ChuStockfish\nid author ChuStockfish contributors\n"
                      "option name EvalFile type string default handcrafted\n"
-                     "option name QDepth type spin default 3 min 0 max 12\n"
+                     "option name Hash type spin default 64 min 1 max 4096\n"
+                     "option name QDepth type spin default 6 min 0 max 12\n"
                      "option name Advance type spin default 2 min 0 max 12\n"
-                     "option name Threads type spin default 1 min 1 max 16\n"
-                     "option name PVS type check default false\n"
+                     "option name Threads type spin default 1 min 1 max 32\n"
+                     "option name PVS type check default true\n"
                      "option name RootGuardNodes type spin default 0 min 0 max 1000000\n"
                      "option name FastQLeaf type check default false\n"
                      "option name MoveTimeMs type spin default 0 min 0 max 600000\nusiok\n";
-      } else if (cmd == "isready") std::cout << "readyok\n";
-      else if (cmd == "setoption") {
+      } else if (cmd == "isready") {
+        std::cout << "readyok\n";
+      } else if (cmd == "setoption") {
         std::string name, value;
         if (!parseSetOption(t, name, value)) throw std::runtime_error("invalid option");
         if (name == "EvalFile") {
@@ -60,9 +67,12 @@ int main() {
             fresh->load(value);
             net = std::move(fresh);
           }
+        } else if (name == "Hash") {
+          hashMb = std::clamp(std::stoi(value), 1, 4096);
+          search.setHashMb(size_t(hashMb));
         } else if (name == "QDepth") qdepth = std::clamp(std::stoi(value), 0, 12);
         else if (name == "Advance") advance = std::clamp(std::stoi(value), 0, 12);
-        else if (name == "Threads") threads = std::clamp(std::stoi(value), 1, 16);
+        else if (name == "Threads") threads = std::clamp(std::stoi(value), 1, 32);
         else if (name == "PVS") pvs = value == "true";
         else if (name == "RootGuardNodes") rootGuardNodes = std::clamp(std::stoi(value), 0, 1000000);
         else if (name == "FastQLeaf") fastQLeaf = value == "true";
@@ -72,10 +82,10 @@ int main() {
         ended = cmd == "gameover";
         previous.clear();
         history.clear();
+        search.clear();
       } else if (cmd == "position") {
         if (ended) std::cout << "info string error position after gameover without usinewgame\n";
         ended = false;
-        // Reuse the already validated prefix when clients send full histories.
         bool extend = valid && previous.size() <= t.size() &&
                       std::equal(previous.begin(), previous.end(), t.begin());
         valid = false;
@@ -104,7 +114,10 @@ int main() {
       } else if (cmd == "go") {
         auto id = goId(t);
         std::string tail = id.empty() ? "" : " id " + id;
-        if (!valid) { std::cout << "bestmove resign" << tail << std::endl; continue; }
+        if (!valid) {
+          std::cout << "bestmove resign" << tail << std::endl;
+          continue;
+        }
         Limits l;
         l.threads = threads;
         l.pvs = pvs;
@@ -123,7 +136,8 @@ int main() {
             int64_t cap = std::max<int64_t>(100, rest / 2 + byo * 9 / 10);
             l.ms = std::min<int64_t>(moveTimeMs, cap);
           } else {
-            l.ms = std::min(rest / 30 + inc * 3 / 4, rest / 2) + byo * 9 / 10;
+            l.softMs = std::min(rest / 35 + inc * 7 / 10, rest / 4) + byo * 8 / 10;
+            l.ms = std::min(rest / 12 + inc * 9 / 10, rest / 2) + byo * 9 / 10;
           }
         }
         stop = false;
@@ -141,7 +155,9 @@ int main() {
           std::cout << "\nbestmove " << (r.move.from < 0 ? "resign" : moveToUsi(r.move)) << tail << std::endl;
         });
       }
-    } catch (const std::exception& e) { std::cout << "info string error " << e.what() << "\n"; }
+    } catch (const std::exception& e) {
+      std::cout << "info string error " << e.what() << "\n";
+    }
     std::cout.flush();
   }
   join();

@@ -23,7 +23,7 @@ from usi import PLY_CAP, Referee, USI, random_opening
 
 
 def play_one(job):
-    (cpu, ref_bin, bin_a, net_a, bin_b, net_b, pair, side_a, open_seed,
+    (cpu, ref_bin, bin_a, net_a, opts_a, bin_b, net_b, opts_b, pair, side_a, open_seed,
      open_plies, nodes, movetime, grace, qdepth, advance, guard, threads) = job
     if cpu is not None and hasattr(os, 'sched_setaffinity'):
         try:
@@ -35,15 +35,19 @@ def play_one(job):
         ref.cmd('rules lishogi', 'ok')
         moves, seen = random_opening(ref, open_plies, open_seed)
         players = []
-        for binary, net in ((bin_a, net_a), (bin_b, net_b)):
+        for binary, net, extra_opts in ((bin_a, net_a, opts_a), (bin_b, net_b, opts_b)):
             p = USI(binary)
             stack.callback(p.close)
             p.send('usi')
             p.read('usiok', time.monotonic() + 10)
-            for k, v in dict(
-                EvalFile=net, QDepth=qdepth, Advance=advance, PVS='false',
+            opts = dict(
+                EvalFile=net, QDepth=qdepth, Advance=advance,
                 FastQLeaf='false', RootGuardNodes=guard, Threads=threads,
-            ).items():
+            )
+            for kv in extra_opts:
+                k, v = kv.split('=', 1)
+                opts[k] = v
+            for k, v in opts.items():
                 p.send(f'setoption name {k} value {v}')
             p.ready()
             p.send('usinewgame')
@@ -110,8 +114,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--a', default='./chustockfish', help='engine A binary')
     p.add_argument('--net-a', default='handcrafted', help='EvalFile for engine A')
+    p.add_argument('--opt-a', action='append', default=[], help='extra USI option K=V for A (repeatable)')
     p.add_argument('--b', default='./chustockfish', help='engine B binary')
     p.add_argument('--net-b', default='handcrafted', help='EvalFile for engine B')
+    p.add_argument('--opt-b', action='append', default=[], help='extra USI option K=V for B (repeatable)')
     p.add_argument('--referee', default='./chustockfish-gen', help='referee binary')
     p.add_argument('--pairs', type=int, default=36, help='opening pairs (2 games/pair)')
     p.add_argument('--seed', type=int, default=2027000, help='base opening seed')
@@ -119,7 +125,7 @@ def main():
     p.add_argument('--movetime', type=int, default=250, help='ms/move (0 to use --nodes)')
     p.add_argument('--grace', type=int, default=50, help='extra deadline grace in ms')
     p.add_argument('--nodes', type=int, default=50000, help='nodes/move when --movetime 0')
-    p.add_argument('--qdepth', type=int, default=2)
+    p.add_argument('--qdepth', type=int, default=6)
     p.add_argument('--advance', type=int, default=2)
     p.add_argument('--root-guard-nodes', type=int, default=2000)
     p.add_argument('--threads', type=int, default=1)
@@ -135,7 +141,7 @@ def main():
         for side_a in (0, 1):
             cpu = (idx % args.workers) if args.pin else None
             jobs.append((
-                cpu, args.referee, args.a, args.net_a, args.b, args.net_b,
+                cpu, args.referee, args.a, args.net_a, args.opt_a, args.b, args.net_b, args.opt_b,
                 pid, side_a, args.seed + pid, args.opening_plies,
                 args.nodes, args.movetime, args.grace, args.qdepth,
                 args.advance, args.root_guard_nodes, args.threads,

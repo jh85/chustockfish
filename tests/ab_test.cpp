@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
     for (auto& w : dual.dualL2Weights) w = int8_t(int(drng() % 65) - 32);
     for (auto& b : dual.dualL2Bias) b = int32_t(int(drng() % 4001) - 2000);
     for (auto& w : dual.dualOutWeights) w = int16_t(int(drng() % 2001) - 1000);
-    dual.dualOutBias = 12345;
+    dual.dualOutBias = {12345};
     for (const char* sfen : {
            kStartSfen,
            "p11/12/12/12/4+e7/5k6/6N5/12/12/12/12/11K b - 1",

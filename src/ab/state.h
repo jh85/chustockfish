@@ -35,6 +35,7 @@ struct Network {
   int kingBuckets = 1;
   int dualL1 = 0;
   int dualL2 = 0;
+  int layerStacks = 1;
   std::vector<int16_t> weights;
   std::array<int16_t, WideWidth> output{};
   static constexpr int MixUnits = 8, MixScale = 1024;
@@ -44,7 +45,7 @@ struct Network {
   int stackUnits = 0;
   std::vector<int16_t> stackWeights;
   std::vector<int16_t> stackBias;
-  // CHUNN008 two-perspective SCReLU + PSQT + optional King-bucket network.
+  // CHUNN008/CHUNN009 two-perspective SCReLU + PSQT + King-bucket (+ optional phase layer stacks).
   std::vector<int16_t> ftWeights;
   std::array<int16_t, HalfWide> ftBias{};
   std::vector<int32_t> ftPsqt;
@@ -53,11 +54,11 @@ struct Network {
   std::vector<int8_t> dualL2Weights;
   std::vector<int32_t> dualL2Bias;
   std::vector<int16_t> dualOutWeights;
-  int32_t dualOutBias = 0;
+  std::vector<int32_t> dualOutBias;
   void load(const std::string& path);
   void add(Acc& acc, int feature, int sign) const;
   int score(const Acc& acc, int perspective = 1) const;
-  int scoreDual(const int16_t* stmAcc, const int16_t* nstmAcc, int32_t psqtDiff) const;
+  int scoreDual(const int16_t* stmAcc, const int16_t* nstmAcc, int32_t psqtDiff, int stackIdx = 0) const;
 };
 
 int material(Role r);
@@ -132,12 +133,18 @@ struct DualAccStack {
   }
 };
 
+struct NullUndo {
+  size_t historyStart = 0;
+  uint64_t context = 0;
+  bool pushedAcc = false;
+};
+
 struct State {
   Position pos;
   const Network* net;
   int advance;
   uint64_t key = 0, context = 0;
-  int balance = 0, live[2]{}, royals[2]{};
+  int balance = 0, live[2]{}, royals[2]{}, totalPieces = 0;
   Acc acc{}, goteAcc{};
   DualAcc dualAcc{};
   AccStack* accStack = nullptr;
@@ -149,6 +156,8 @@ struct State {
         const Network* n = nullptr, int advanceBonus = 2);
   Undo make(Move m);
   void undo(const Undo& u);
+  NullUndo makeNull();
+  void undoNull(const NullUndo& u);
   int eval(bool leaf = false) const;
   StatusResult status(bool hasMoves) const;
   bool drawnByHistory() const;

@@ -4,18 +4,18 @@
 #
 # Usage: tools/play_server.sh [SERVER] [NET_PATH]
 #   SERVER    host:port of chu-server (default: $SERVER or panda97.local:4081)
-#   NET_PATH  .nnue file (default: models/safe-b16-rank04-w1024.nnue)
+#   NET_PATH  .nnue file (default: models/chustockfish-v2-w1024.nnue)
 #
 # env: BOT_NAME (chustockfish), LEAGUE (floodgate-600-10F), PASSWORD (bots),
-#      MOVETIME_MS (10000), THREADS (8), QDEPTH (2), ADVANCE (2),
-#      ROOT_GUARD_NODES (2000), MARGIN_MS (1000), GAMES (1000000),
+#      MOVETIME_MS (10000), THREADS (8), HASH (256), QDEPTH (6), PVS (true),
+#      ADVANCE (2), ROOT_GUARD_NODES (2000), MARGIN_MS (1000), GAMES (1000000),
 #      BRIDGE (path to chu-bridge), OUT (log dir; temp dir by default)
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SERVER=${SERVER:-panda97.local:4081}
 if [[ $# -gt 0 && $1 != *.nnue ]]; then SERVER=$1; shift; fi
-NET=${1:-$ROOT/models/safe-b16-rank04-w1024.nnue}
+NET=${1:-$ROOT/models/chustockfish-v2-w1024.nnue}
 
 host=${SERVER%:*}
 port=${SERVER##*:}
@@ -38,7 +38,9 @@ LEAGUE=${LEAGUE:-floodgate-600-10F}
 PASSWORD=${PASSWORD:-bots}
 MOVETIME_MS=${MOVETIME_MS:-10000}
 THREADS=${THREADS:-8}
-QDEPTH=${QDEPTH:-2}
+HASH=${HASH:-256}
+QDEPTH=${QDEPTH:-6}
+PVS=${PVS:-true}
 ADVANCE=${ADVANCE:-2}
 ROOT_GUARD_NODES=${ROOT_GUARD_NODES:-2000}
 MARGIN_MS=${MARGIN_MS:-1000}
@@ -54,7 +56,7 @@ echo "bot:      $BOT_NAME"
 echo "server:   $SERVER (league: $LEAGUE)"
 echo "engine:   $ENG"
 echo "net:      $NET"
-echo "settings: MoveTimeMs=$MOVETIME_MS Threads=$THREADS QDepth=$QDEPTH Advance=$ADVANCE RootGuardNodes=$ROOT_GUARD_NODES margin_ms=$MARGIN_MS"
+echo "settings: MoveTimeMs=$MOVETIME_MS Threads=$THREADS Hash=$HASH QDepth=$QDEPTH PVS=$PVS Advance=$ADVANCE RootGuardNodes=$ROOT_GUARD_NODES margin_ms=$MARGIN_MS"
 echo "log:      $LOG"
 
 child=""
@@ -71,7 +73,9 @@ while :; do
     --log-format json \
     --engine "$ENG" \
     --usi-option "EvalFile=$NET" \
+    --usi-option "Hash=$HASH" \
     --usi-option "QDepth=$QDEPTH" \
+    --usi-option "PVS=$PVS" \
     --usi-option "Advance=$ADVANCE" \
     --usi-option "RootGuardNodes=$ROOT_GUARD_NODES" \
     --usi-option "Threads=$THREADS" \

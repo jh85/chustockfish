@@ -105,25 +105,38 @@ def main():
         output = np.frombuffer(data, dtype='<i2', count=hidden, offset=cursor).astype(np.int64); cursor += hidden * 2
         assert cursor == len(data)
         single_mixer = (material, mix, bias)
-    elif data[:8] == b'CHUNN008':
-        half_w, buckets, base_f, u1, u2, qa, qw, psqt_scale = struct.unpack_from('<8H', data, 8)
-        assert base_f == 2 * 39 * 144 + 144 and buckets in (1, 16) and (qa, qw, psqt_scale) == (256, 64, 256)
+    elif data[:8] in (b'CHUNN008', b'CHUNN009'):
+        is_v9 = data[:8] == b'CHUNN009'
+        if is_v9:
+            half_w, buckets, base_f, u1, u2, stacks, qa, qw, psqt_scale = struct.unpack_from('<9H', data, 8)
+            cur = 26
+        else:
+            half_w, buckets, base_f, u1, u2, qa, qw, psqt_scale = struct.unpack_from('<8H', data, 8)
+            stacks = 1
+            cur = 24
+        assert base_f == 2 * 39 * 144 + 144 and buckets in (1, 16) and stacks in (1, 4, 8)
+        assert (qa, qw, psqt_scale) == (256, 64, 256)
         rows = buckets * base_f
-        cur = 24
         ft_w = np.frombuffer(data, dtype='<i2', count=rows * half_w, offset=cur).astype(np.int32).reshape(rows, half_w)
         cur += rows * half_w * 2
         ft_b = np.frombuffer(data, dtype='<i2', count=half_w, offset=cur).astype(np.int32); cur += half_w * 2
         ft_p = np.frombuffer(data, dtype='<i4', count=rows, offset=cur).astype(np.int64); cur += rows * 4
-        l1_w = np.frombuffer(data, dtype='<i1', count=u1 * 2 * half_w, offset=cur).astype(np.int64).reshape(u1, 2 * half_w)
-        cur += u1 * 2 * half_w
-        l1_b = np.frombuffer(data, dtype='<i4', count=u1, offset=cur).astype(np.int64); cur += u1 * 4
-        l2_w = np.frombuffer(data, dtype='<i1', count=u2 * u1, offset=cur).astype(np.int64).reshape(u2, u1)
-        cur += u2 * u1
-        l2_b = np.frombuffer(data, dtype='<i4', count=u2, offset=cur).astype(np.int64); cur += u2 * 4
-        out_w = np.frombuffer(data, dtype='<i2', count=u2, offset=cur).astype(np.int64); cur += u2 * 2
-        out_b = int(np.frombuffer(data, dtype='<i4', count=1, offset=cur)[0]); cur += 4
-        assert cur == len(data), f'unexpected CHUNN008 length: {cur} != {len(data)}'
-        dual_net = (half_w, buckets, base_f, ft_w, ft_b, ft_p, l1_w, l1_b, l2_w, l2_b, out_w, out_b)
+        l1_ws, l1_bs, l2_ws, l2_bs, out_ws, out_bs = [], [], [], [], [], []
+        for _ in range(stacks):
+            l1_ws.append(np.frombuffer(data, dtype='<i1', count=u1 * 2 * half_w, offset=cur).astype(np.int64).reshape(u1, 2 * half_w))
+            cur += u1 * 2 * half_w
+            l1_bs.append(np.frombuffer(data, dtype='<i4', count=u1, offset=cur).astype(np.int64))
+            cur += u1 * 4
+            l2_ws.append(np.frombuffer(data, dtype='<i1', count=u2 * u1, offset=cur).astype(np.int64).reshape(u2, u1))
+            cur += u2 * u1
+            l2_bs.append(np.frombuffer(data, dtype='<i4', count=u2, offset=cur).astype(np.int64))
+            cur += u2 * 4
+            out_ws.append(np.frombuffer(data, dtype='<i2', count=u2, offset=cur).astype(np.int64))
+            cur += u2 * 2
+            out_bs.append(int(np.frombuffer(data, dtype='<i4', count=1, offset=cur)[0]))
+            cur += 4
+        assert cur == len(data), f'unexpected CHUNN008/009 length: {cur} != {len(data)}'
+        dual_net = (half_w, buckets, base_f, stacks, ft_w, ft_b, ft_p, l1_ws, l1_bs, l2_ws, l2_bs, out_ws, out_bs)
     else:
         assert data[:8] == b'CHUNN001'
 
@@ -141,8 +154,10 @@ def main():
             engine.send('eval')
             value = int(engine.read('eval', time.monotonic() + 2)[0].split()[1])
             if dual_net is not None:
-                half_w, buckets, base_f, ft_w, ft_b, ft_p, l1_w, l1_b, l2_w, l2_b, out_w, out_b = dual_net
+                half_w, buckets, base_f, stacks, ft_w, ft_b, ft_p, l1_ws, l1_bs, l2_ws, l2_bs, out_ws, out_bs = dual_net
                 pos = chu_enc.Position(sfen)
+                total_pieces = sum(1 for pc in pos.board if pc)
+                st_idx = 0 if stacks <= 1 else max(0, min(stacks - 1, (total_pieces - 1) * stacks // 92))
                 accs, psqts = [], []
                 for persp in (0, 1):
                     b = 0
@@ -173,9 +188,9 @@ def main():
                     psqts.append(p_sum)
                 stm = pos.side_to_move
                 a0 = np.concatenate([accs[stm], accs[1 - stm]])
-                a1 = np.clip(l1_w @ a0 + l1_b, 0, 128 * 64) >> 6
-                a2 = np.clip(l2_w @ a1 + l2_b, 0, 128 * 64) >> 6
-                total = int(psqts[stm] - psqts[1 - stm]) * 32 + out_b + int(a2 @ out_w)
+                a1 = np.clip(l1_ws[st_idx] @ a0 + l1_bs[st_idx], 0, 128 * 64) >> 6
+                a2 = np.clip(l2_ws[st_idx] @ a1 + l2_bs[st_idx], 0, 128 * 64) >> 6
+                total = int(psqts[stm] - psqts[1 - stm]) * 32 + out_bs[st_idx] + int(a2 @ out_ws[st_idx])
                 expected = max(-24000, min(24000, (1 if total >= 0 else -1) * (abs(total) // 8192)))
                 assert value == expected, (sfen, value, expected)
                 continue
