@@ -2,7 +2,7 @@
 
 A standalone C++17 alpha-beta + NNUE engine and training suite for **Chu Shogi** (12×12 board, Lishogi rules).
 
-## Architecture (`v0.2.1` / `CHUNN010`-ready)
+## Architecture (`v0.3.0`)
 
 - **NNUE (`CHUNN009` / `CHUNN010`, `w1024`)**:
   - `CHUNN009`: Two-perspective (`2 × 512`) `int16` feature transformer with `SCReLU`, `16` spatial (`4 × 4`) primary-royal King-zone buckets, **8 phase-bucketed output MLP layer stacks** with AVX-512 VNNI (`_mm512_dpbusd_epi32`), anti-Goodhart anchored PSQT, and exact `0-cp` Python/C++ integer parity.
@@ -27,16 +27,16 @@ This builds:
 - `./chustockfish-datagen` — self-play data generator & `QDepth` quiescence-leaf extractor
 - `./chustockfish-lab` — search & NNUE micro-benchmarks (`bench`, `evalbench`, `solve`, `guard3`)
 
-## Pretrained Network (`v0.2.0`)
+## Pretrained Network (`v0.3.0`)
 
-Download `chustockfish-v2-w1024.nnue` (~179 MB) from the [v0.2.0 GitHub Release](https://github.com/jh85/chustockfish/releases/tag/v0.2.0) into `models/`:
+Download `chustockfish-v3-w1024.nnue` (~201 MB, `CHUNN010`, trained on 926k `iter_0999`-labeled DAgger leaves + 40k 3-sibling roots) from the [v0.3.0 GitHub Release](https://github.com/jh85/chustockfish/releases/tag/v0.3.0) into `models/`:
 
 ```bash
 mkdir -p models
-gh release download v0.2.0 -R jh85/chustockfish -p chustockfish-v2-w1024.nnue -D models/
+gh release download v0.3.0 -R jh85/chustockfish -p chustockfish-v3-w1024.nnue -D models/
 ```
 
-### Verified Equal-Time Progression (`250 ms/move`, Lishogi rules, 0 forfeits)
+### Verified Equal-Time Progression (`200–250 ms/move`, Lishogi rules, 0 forfeits)
 
 | Matchup | Games | W–D–L | Score (95% CI) | Elo |
 |---|---:|---:|---:|---:|
@@ -45,6 +45,10 @@ gh release download v0.2.0 -R jh85/chustockfish -p chustockfish-v2-w1024.nnue -D
 | **NNUE v2 (`CHUNN009`) vs. NNUE v1** (both on Search v2, 2-ply) | 36 | 27–3–6 | **79.17%** `[66.67%, 90.28%]` | **+232** |
 | **Full `v0.2.0` vs. `v0.1.0`** | 72 | 70–2–0 | **98.61%** `[96.53%, 100.00%]` | **+741** |
 | **Search v2.1 vs. Search v2.0** (same `v0.2.0` NNUE, `200 ms/move`) | 72 | 45–9–18 | **68.75%** `[59.72%, 77.78%]` | **+137** |
+| **NNUE v3 (`CHUNN010` `aux0`) vs. `aux32`** (`200 ms/move`, same `iter_0999` 926k pool) | 48 | 27–4–17 | **60.42%** `[50.00%, 70.83%]` | **+73** |
+| **NNUE v3 post-rank (40k siblings) vs. pre-rank** (`200 ms/move`) | 48 | 28–6–14 | **64.58%** `[55.21%, 73.96%]` | **+104** |
+| **NNUE v3 (`CHUNN010`) vs. NNUE v2 (`CHUNN009`)** (both Search v2.1, `200 ms/move`) | 72 | 45–6–21 | **66.67%** `[56.94%, 76.39%]` | **+120** |
+| **Full `v0.3.0` vs. `v0.2.0`** (`200 ms/move`) | 72 | 61–0–11 | **84.72%** `[76.39%, 93.06%]` | **+298** |
 
 ## Playing
 
@@ -52,7 +56,7 @@ gh release download v0.2.0 -R jh85/chustockfish -p chustockfish-v2-w1024.nnue -D
 ```bash
 ./chustockfish <<'EOF'
 usi
-setoption name EvalFile value models/chustockfish-v2-w1024.nnue
+setoption name EvalFile value models/chustockfish-v3-w1024.nnue
 setoption name Hash value 256
 setoption name QDepth value 6
 setoption name PVS value true
@@ -69,7 +73,7 @@ EOF
 ### On a `chu-server` (via `chu-bridge`)
 ```bash
 BOT_NAME=chustockfish MOVETIME_MS=10000 THREADS=8 HASH=256 \
-  ./tools/play_server.sh panda97:4081 models/chustockfish-v2-w1024.nnue
+  ./tools/play_server.sh panda97:4081 models/chustockfish-v3-w1024.nnue
 ```
 
 *(Set `MOVETIME_MS=0` if you prefer adaptive Fischer clock management over fixed 10 s/move.)*

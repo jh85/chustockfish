@@ -24,7 +24,51 @@ import distill_az as DAZ
 import train_nnue as T
 
 
-def label_sfens(sfens, checkpoint, d_model=256, blocks=6, heads=8, batch=64, workers=12):
+_WORKER_NET = None
+_WORKER_BATCH = 64
+
+
+def _init_bf16_worker(ckpt_path, d_model, blocks, heads, batch_size):
+    global _WORKER_NET, _WORKER_BATCH
+    for k in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
+        os.environ[k] = '1'
+    import torch
+    sys.path.insert(0, str(TRAIN_DIR))
+    from az_model import ChuNet
+    torch.set_num_threads(1)
+    blob = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+    sd = blob['model'] if isinstance(blob, dict) and 'model' in blob else blob
+    net = ChuNet(d_model=d_model, blocks=blocks, heads=heads)
+    net.load_state_dict(sd)
+    net.eval().to(torch.bfloat16)
+    _WORKER_NET = net
+    _WORKER_BATCH = batch_size
+
+
+def _run_bf16_chunk(sfens):
+    import torch
+    import torch.nn.functional as F
+    import encode as enc
+    from az_model import NUM_PLANES, BOARD
+    net = _WORKER_NET
+    bs = _WORKER_BATCH
+    n = len(sfens)
+    wdl = np.empty((n, 3), dtype=np.float32)
+    with torch.no_grad():
+        for i in range(0, n, bs):
+            batch_s = sfens[i:i + bs]
+            x = np.stack([enc.encode_position(enc.Position(s)) for s in batch_s])
+            t = torch.from_numpy(x).to(torch.bfloat16)
+            b = t.shape[0]
+            h = net.embed(t.reshape(b, NUM_PLANES, BOARD).permute(0, 2, 1)) + net.pos
+            for blk in net.trunk:
+                h = blk(h)
+            logits = net.vfc(net.vpool(net.norm(h)).reshape(b, 8 * BOARD)).float()
+            wdl[i:i + b] = F.softmax(logits, dim=-1).numpy()
+    return wdl
+
+
+def label_sfens(sfens, checkpoint, d_model=256, blocks=6, heads=8, batch=64, workers=12, chunk_size=1024):
     import torch
     if torch.cuda.is_available():
         import torch.nn.functional as F
@@ -51,12 +95,26 @@ def label_sfens(sfens, checkpoint, d_model=256, blocks=6, heads=8, batch=64, wor
                 wdl[i:i + b] = F.softmax(logits, dim=-1).cpu().numpy()
         return wdl
 
-    parts = DAZ._parallel_map(
-        DAZ._label_chunk_bf16, sfens,
-        lambda sl: (checkpoint, d_model, blocks, heads, batch, sl),
-        workers,
-    )
-    return np.concatenate(parts, axis=0)
+    t0 = time.monotonic()
+    chunks = [sfens[i:i + chunk_size] for i in range(0, len(sfens), chunk_size)]
+    out = []
+    done = 0
+    next_log = max(chunk_size * workers, 32768)
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_init_bf16_worker,
+        initargs=(str(checkpoint), d_model, blocks, heads, batch),
+    ) as pool:
+        for res in pool.map(_run_bf16_chunk, chunks):
+            out.append(res)
+            done += len(res)
+            if done >= next_log or done == len(sfens):
+                dt = time.monotonic() - t0
+                rate = done / max(1e-6, dt)
+                eta = (len(sfens) - done) / max(1e-6, rate)
+                print(f'  labeled {done:,}/{len(sfens):,} ({100*done/len(sfens):5.1f}%) | {rate:.1f} pos/s | ETA {eta/60:.1f}m', flush=True)
+                next_log = done + max(chunk_size * workers * 2, 40960)
+    return np.concatenate(out, axis=0)
 
 
 def main():

@@ -196,11 +196,13 @@ def main():
         p_sfens = d['sfens'].tolist()
         p_dev = d['is_dev'].astype(bool).tolist()
         p_w = d['sample_weight'].astype(np.float32).tolist() if 'sample_weight' in d.files else [1.0] * len(p_sfens)
-        for s, isd, w in zip(p_sfens, p_dev, p_w):
-            if isd and add_leaf(s, True, 1.0, 0, -1.0):
+        p_src = d['source_tag'].astype(np.int8).tolist() if 'source_tag' in d.files else [0] * len(p_sfens)
+        p_z = d['game_z'].astype(np.float32).tolist() if 'game_z' in d.files else [-1.0] * len(p_sfens)
+        for s, isd, w, st, gz in zip(p_sfens, p_dev, p_w, p_src, p_z):
+            if isd and add_leaf(s, True, float(w), int(st), float(gz)):
                 n_prior_dev += 1
-        for s, isd, w in zip(p_sfens, p_dev, p_w):
-            if not isd and add_leaf(s, False, min(1.5, float(w)), 0, -1.0):
+        for s, isd, w, st, gz in zip(p_sfens, p_dev, p_w, p_src, p_z):
+            if not isd and add_leaf(s, False, min(2.5, float(w)), int(st), float(gz)):
                 n_prior_tr += 1
         print(f'[1/4] Prior dataset: +{n_prior_tr:,} train, +{n_prior_dev:,} dev ({time.monotonic()-t0:.1f}s)', flush=True)
 
