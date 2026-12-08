@@ -2,10 +2,15 @@
 
 A standalone C++17 alpha-beta + NNUE engine and training suite for **Chu Shogi** (12×12 board, Lishogi rules).
 
-## Architecture (`v0.2.0`)
+## Architecture (`v0.2.1` / `CHUNN010`-ready)
 
-- **NNUE (`CHUNN009`, `w1024`)**: Two-perspective (`2 × 512`) `int16` feature transformer with `SCReLU` activation, `16` spatial (`4 × 4`) primary-royal King-zone buckets (`16 × 11,376` base piece-square + lion-immunity features), **8 phase-bucketed output MLP layer stacks** (`1024 → 16 → 32 → 1` per stack, indexed by live piece count) with AVX-512 VNNI (`_mm512_dpbusd_epi32`) acceleration, **anti-Goodhart anchored PSQT** (role-only learned piece values + tightly bounded square residual), and exact `0-cp` Python/C++ integer parity.
-- **Search v2**: Lock-free 4-way bucketed shared transposition table (`Hash` USI option, `depth >=` cutoffs, persistent across moves), **Lazy SMP** multi-threading, **PVS**, **Aspiration Windows**, **Killers + Countermove + Butterfly History** quiet ordering, **Late Move Reductions (LMR)**, Chu-Shogi-safe **Null-Move Pruning (NMP)** (guarded against check, bare-king zugzwang, and lion-capture immunity), **RFP / Futility / LMP**, **SEE + Delta Pruning** in `QDepth=6` quiescence search, lazy no-store-leaf ply-stack accumulator, 3-ply `RootGuardNodes` proof, and adaptive Fischer time management (plus optional `MoveTimeMs` fixed time/move).
+- **NNUE (`CHUNN009` / `CHUNN010`, `w1024`)**:
+  - `CHUNN009`: Two-perspective (`2 × 512`) `int16` feature transformer with `SCReLU`, `16` spatial (`4 × 4`) primary-royal King-zone buckets, **8 phase-bucketed output MLP layer stacks** with AVX-512 VNNI (`_mm512_dpbusd_epi32`), anti-Goodhart anchored PSQT, and exact `0-cp` Python/C++ integer parity.
+  - `CHUNN010`: Adds **18 horizontally-mirrored `2 × 2` King-zone buckets (`HalfKAv2_hm`)** with translation-invariant `(role, dx_2x2, dy_2x2)` King-relative training factorization (folded at export, zero runtime cost), optional **64 symmetric tactical/positional auxiliary features** (`32 stm + 32 nstm`: king safety, enemy-king attack pressure, slider mobility, hanging majors; `1024 + 64 = 1088` AVX-512 VNNI aligned), and anti-Goodhart MLP regularization / over-optimism suppression.
+- **Search v2.1** (**+137 Elo** over Search v2.0):
+  - O(1) 40 KB `AttackTable` ray/jump lookup, zero-heap-allocation move/candidate pools, dedicated `generateTacticalInto()` for quiescence search with pre-movegen stand-pat and exact royal-check frontier exits (**+48.5% NPS**, **+1.0 ply** median depth).
+  - Multi-capture iterative **Chu Shogi SEE**, **Capture History**, **Internal Iterative Reductions (IIR)**, **Improving-aware & Bad-Capture LMR**, **NMP mate-threat awareness**, conservative **Singular Extensions**, and **18 SPSA-tunable search USI options**.
+  - Lock-free 4-way bucketed shared TT, **Lazy SMP**, **PVS**, **Aspiration Windows**, **Killers + Countermove + Butterfly History**, Chu-Shogi-guarded **NMP**, **RFP / Futility / LMP**, 3-ply `RootGuardNodes` proof, and adaptive Fischer time management (plus optional `MoveTimeMs` fixed time/move).
 
 ## Build & Test
 
@@ -39,6 +44,7 @@ gh release download v0.2.0 -R jh85/chustockfish -p chustockfish-v2-w1024.nnue -D
 | **NNUE v2 (`CHUNN009`) vs. NNUE v1** (both on Search v2, 10-ply) | 72 | 54–5–13 | **78.47%** `[68.06%, 87.50%]` | **+225** |
 | **NNUE v2 (`CHUNN009`) vs. NNUE v1** (both on Search v2, 2-ply) | 36 | 27–3–6 | **79.17%** `[66.67%, 90.28%]` | **+232** |
 | **Full `v0.2.0` vs. `v0.1.0`** | 72 | 70–2–0 | **98.61%** `[96.53%, 100.00%]` | **+741** |
+| **Search v2.1 vs. Search v2.0** (same `v0.2.0` NNUE, `200 ms/move`) | 72 | 45–9–18 | **68.75%** `[59.72%, 77.78%]` | **+137** |
 
 ## Playing
 
@@ -95,14 +101,43 @@ python3 -m venv .venv
   --workers 12
 ```
 
-### Train & Export `CHUNN009` NNUE (with 0-cp C++ Parity Check)
+### Option C: 2-Stage Iterative DAgger Harvest + Teacher Labeling (`CHUNN010`)
+```bash
+# Stage 1 (no checkpoint needed): pre-harvest 1M+ unlabeled Q-leaves, adversarial PV-leaves & siblings
+.venv/bin/python train/harvest_dagger.py \
+  --net models/chustockfish-v2-w1024.nnue \
+  --server http://panda97.local:8080 --player nnue_w1024 \
+  --out data/unlabeled_dagger_v3.npz \
+  --sibling-out data/unlabeled_siblings_v3.npz \
+  --workers 12
+
+# Stage 2 (once your best ChuNet .pt checkpoint arrives): label & encode for CHUNN010
+.venv/bin/python train/label_v3.py \
+  --checkpoint /path/to/best_iter.pt \
+  --unlabeled data/unlabeled_dagger_v3.npz \
+  --unlabeled-siblings data/unlabeled_siblings_v3.npz \
+  --out-dataset data/dataset_v3.npz \
+  --out-siblings data/siblings_v3_kb18_a32.npz \
+  --king-buckets 18 --aux-per-persp 32 --workers 12
+```
+
+### Train & Export `CHUNN010` NNUE (with 0-cp C++ Parity Check)
 ```bash
 .venv/bin/python train/train_nnue.py \
-  --dataset data/selfplay_dataset.npz \
-  --out models/my_v2_w1024.nnue \
-  --half-width 512 --king-buckets 16 --layer-stacks 8 --l1 16 --l2 32 --epochs 20 \
-  --sibling-npz data/selfplay_siblings.npz --rank-epochs 3 --rank-weight 0.04 \
+  --dataset data/dataset_v3.npz \
+  --out models/chustockfish-v3-w1024.nnue \
+  --half-width 512 --king-buckets 18 --aux-per-persp 32 --layer-stacks 8 --l1 32 --l2 32 \
+  --mlp-cap 750 --over-optimism-weight 0.35 --epochs 20 \
+  --sibling-npz data/siblings_v3_kb18_a32.npz --rank-epochs 3 --rank-weight 0.04 \
   --engine ./chustockfish
+```
+
+### SPSA Search Parameter Tuning
+```bash
+.venv/bin/python train/spsa_tune.py \
+  --engine ./chustockfish --net models/chustockfish-v3-w1024.nnue \
+  --iters 80 --pairs-per-iter 6 --eval-every 20 --eval-pairs 24 \
+  --movetime 120 --workers 12 --out spsa_v3.json
 ```
 
 ### Match Evaluation

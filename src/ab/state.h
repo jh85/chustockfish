@@ -24,6 +24,7 @@ constexpr int SquareRows = RoleCount * kSquares;
 constexpr int LionDistanceRows = kFiles - 1;  // Chebyshev distances 1..11.
 constexpr int HalfWide = WideWidth / 2;
 constexpr int DualBaseFeatures = 2 * RoleCount * kSquares + kSquares;
+constexpr int DualAuxPerPersp = 32;
 using Acc = std::array<int32_t, WideWidth>;
 struct Network {
   bool colorSeparated = false;
@@ -33,6 +34,7 @@ struct Network {
   int width = NarrowWidth;
   int halfWidth = 0;
   int kingBuckets = 1;
+  int auxPerPersp = 0;
   int dualL1 = 0;
   int dualL2 = 0;
   int layerStacks = 1;
@@ -45,7 +47,7 @@ struct Network {
   int stackUnits = 0;
   std::vector<int16_t> stackWeights;
   std::vector<int16_t> stackBias;
-  // CHUNN008/CHUNN009 two-perspective SCReLU + PSQT + King-bucket (+ optional phase layer stacks).
+  // CHUNN008/009/010 two-perspective SCReLU + PSQT + King-bucket (+ phase layer stacks + optional tactical aux).
   std::vector<int16_t> ftWeights;
   std::array<int16_t, HalfWide> ftBias{};
   std::vector<int32_t> ftPsqt;
@@ -58,8 +60,12 @@ struct Network {
   void load(const std::string& path);
   void add(Acc& acc, int feature, int sign) const;
   int score(const Acc& acc, int perspective = 1) const;
-  int scoreDual(const int16_t* stmAcc, const int16_t* nstmAcc, int32_t psqtDiff, int stackIdx = 0) const;
+  int scoreDual(const int16_t* stmAcc, const int16_t* nstmAcc, int32_t psqtDiff,
+                int stackIdx = 0, const uint8_t* auxStm = nullptr,
+                const uint8_t* auxNstm = nullptr) const;
 };
+
+void computeDualAux(const Position& pos, uint8_t out[2][DualAuxPerPersp]);
 
 int material(Role r);
 int signedValue(uint8_t piece, int square, int advance);

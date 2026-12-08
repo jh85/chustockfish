@@ -99,48 +99,59 @@ inline int promotionGain(const State& s, Move m) {
   return material(static_cast<Role>(promoteRole(fromR))) - material(fromR);
 }
 
-// Cheapest attacker value of color `by` attacking `target` (ignoring pieces on rem1/rem2).
-inline int cheapestAttacker(const Position& pos, Color by, int target, int rem1, int rem2) {
-  int best = 100000;
-  for (int f = 0; f < kSquares; ++f) {
-    if (f == rem1 || f == rem2) continue;
-    uint8_t p = pos.board[f];
-    if (!p || colorOf(p) != by) continue;
-    int v = material(roleOf(p));
-    if (v >= best) continue;
-    if (pieceAttacks(pos, f, target, by, rem1, rem2)) best = v;
-  }
-  return best;
-}
-
-// Fast Chu Shogi Static Exchange Evaluation threshold check.
-// Handles igui (m.from == m.to), double captures (m.mid), promotions, and X-ray defenders.
+// Multi-capture Chu Shogi Static Exchange Evaluation threshold check.
+// Handles igui (m.from == m.to), double captures (m.mid), promotions, and X-ray recaptures.
 inline bool seeGe(const State& s, Move m, int gain, int threshold) {
   if (m.promote || m.from == m.to) return gain >= threshold;
-  if (gain < threshold) return false;
+  int swap = gain - threshold;
+  if (swap < 0) return false;
   const int attVal = material(roleOf(s.pos.at(m.from)));
-  if (gain - attVal >= threshold) return true;
-  const Color us = s.pos.sideToMove;
-  const int rem2 = (m.mid >= 0 && m.mid != m.from && m.mid != m.to) ? m.mid : kNoSquare;
-  const int oppAtt = cheapestAttacker(s.pos, !us, m.to, m.from, rem2);
-  if (oppAtt >= 100000) return true;  // Destination is undefended.
-  // Destination is defended: if we don't recapture, net is gain - attVal (< threshold).
-  if (!threatened(s.pos, us, m.to, /*pawnsOnly=*/false, m.from, rem2)) return false;
-  // Both sides attack m.to: optimistic bound assuming we recapture opponent's cheapest attacker.
-  return gain - attVal + oppAtt >= threshold;
+  swap = attVal - swap;
+  if (swap <= 0) return true;
+
+  SquareMask144 removed;
+  removed.set(m.from);
+  if (m.mid >= 0 && m.mid != m.from && m.mid != m.to) removed.set(m.mid);
+
+  int res = 1;
+  Color side = !s.pos.sideToMove;
+  const int target = m.to;
+  for (int iter = 0; iter < 8; ++iter) {
+    int bestSq = -1;
+    int bestVal = 100000;
+    for (int f = 0; f < kSquares; ++f) {
+      if (removed.has(f)) continue;
+      uint8_t p = s.pos.board[f];
+      if (!p || colorOf(p) != side) continue;
+      int v = material(roleOf(p));
+      if (v >= bestVal) continue;
+      if (pieceAttacksMask(s.pos, f, target, side, removed)) {
+        bestVal = v;
+        bestSq = f;
+      }
+    }
+    if (bestSq < 0) break;
+    removed.set(bestSq);
+    res ^= 1;
+    swap = bestVal - swap;
+    if (swap < res) break;
+    side = !side;
+  }
+  return res != 0;
 }
 
 struct LMRTable {
   int table[64][64]{};
-  LMRTable() {
+  void init(int baseHundredths, int divHundredths) {
+    const double base = double(baseHundredths) / 100.0;
+    const double div = std::max(0.5, double(divHundredths) / 100.0);
     for (int d = 1; d < 64; ++d) {
       for (int m = 1; m < 64; ++m) {
-        table[d][m] = std::max(0, int(0.75 + std::log(double(d)) * std::log(double(m)) / 2.25));
+        table[d][m] = std::max(0, int(base + std::log(double(d)) * std::log(double(m)) / div));
       }
     }
   }
 };
-const LMRTable kLMR;
 
 struct Candidate {
   Move move;
@@ -155,6 +166,7 @@ struct Worker {
   std::atomic<bool>& smpStop;
   TranspositionTable& tt;
   Limits limits;
+  const LMRTable& lmr;
   std::chrono::steady_clock::time_point deadline;
   std::atomic<int64_t>* sharedNodes = nullptr;
   bool isMain = true;
@@ -162,8 +174,11 @@ struct Worker {
 
   AccStack accStack;
   DualAccStack dualStack;
+  std::vector<Move> moveBuf[MaxPly];
+  std::vector<Candidate> candBuf[MaxPly];
   Move killers[MaxPly][2]{};
   int16_t history[2][kSquares][kSquares]{};
+  int16_t capHistory[2][RoleCount][kSquares]{};
   Move counterMove[2][kSquares][kSquares]{};
   int evalStack[MaxPly]{};
 
@@ -171,8 +186,8 @@ struct Worker {
   uint32_t pollCounter = 0;
 
   Worker(std::atomic<bool>& gStop, std::atomic<bool>& sStop, TranspositionTable& table,
-         Limits lim, std::chrono::steady_clock::time_point dl, bool mainThread)
-      : stop(gStop), smpStop(sStop), tt(table), limits(lim), deadline(dl), isMain(mainThread) {}
+         Limits lim, const LMRTable& lmrTbl, std::chrono::steady_clock::time_point dl, bool mainThread)
+      : stop(gStop), smpStop(sStop), tt(table), limits(lim), lmr(lmrTbl), deadline(dl), isMain(mainThread) {}
 
   inline void checkStop() {
     if (stop.load(std::memory_order_relaxed) || smpStop.load(std::memory_order_relaxed))
@@ -199,6 +214,13 @@ struct Worker {
     h = int16_t(h + clamped - (int(h) * std::abs(clamped)) / 16384);
   }
 
+  inline void updateCapHistory(Color c, Role movedRole, Move m, int bonus) {
+    if (m.to < 0) return;
+    int16_t& h = capHistory[c][movedRole][m.to];
+    int clamped = std::clamp(bonus, -2000, 2000);
+    h = int16_t(h + clamped - (int(h) * std::abs(clamped)) / 16384);
+  }
+
   bool isRepetition(const State& s, int ply) const {
     if (s.drawnByHistory()) return true;
     // Detect 2-fold repetition strictly inside the search tree to cut loops immediately.
@@ -214,14 +236,23 @@ struct Worker {
   int qsearch(State& s, int qply, int ply, int alpha, int beta, bool pvNode) {
     countNode();
     ++result.qnodes;
-    const bool frontier = qply >= limits.qdepth || ply >= MaxPly - 2;
-    const bool quietLeaf = limits.fastQLeaf && frontier && !inCheck(s.pos, !s.pos.sideToMove);
-    std::vector<Move> moves;
-    if (!quietLeaf) moves = generateLegal(s.pos);
-    auto end = s.status(quietLeaf ? hasLegalMove(s.pos) : !moves.empty());
-    if (end.end != GameEnd::Playing) return terminalScore(end, s.pos.sideToMove, ply);
+    const Color us = s.pos.sideToMove;
+    auto end = s.status(hasLegalMove(s.pos));
+    if (end.end != GameEnd::Playing) return terminalScore(end, us, ply);
     if (isRepetition(s, ply)) return 0;
-    if (quietLeaf) return s.eval(true);
+
+    const bool frontier = qply >= limits.qdepth || ply >= MaxPly - 2;
+    if (frontier) {
+      if (!inCheck(s.pos, !us)) return s.eval(true);
+      auto& moves = moveBuf[ply];
+      generateTacticalInto(s.pos, moves);
+      for (Move m : moves) {
+        int royals = 0;
+        captureGain(s, m, royals);
+        if (royals && royals == s.royals[!us]) return Win - ply - 1;
+      }
+      return s.eval(true);
+    }
 
     const bool useTT = s.pos.moveNumber < 980;
     const uint64_t ttKey = s.key;
@@ -241,45 +272,53 @@ struct Worker {
     }
 
     const bool small = s.live[0] <= 2 || s.live[1] <= 2;
-    const bool threatenedRoyal = !frontier && inCheck(s.pos, s.pos.sideToMove);
+    const bool threatenedRoyal = inCheck(s.pos, us);
     const int originalAlpha = alpha;
 
     int best = -Inf;
     int standPat = -Inf;
-    if (!frontier && !threatenedRoyal && !small) {
+    if (!threatenedRoyal && !small) {
       standPat = s.eval(false);
       best = standPat;
       if (best >= beta) return best;
       if (best > alpha) alpha = best;
     }
 
-    std::vector<Candidate> ordered;
-    ordered.reserve(moves.size());
+    auto& moves = moveBuf[ply];
+    if (!threatenedRoyal && !small) {
+      generateTacticalInto(s.pos, moves);
+    } else {
+      generateLegalInto(s.pos, moves);
+    }
+
+    const SearchParams& P = limits.params;
+    auto& ordered = candBuf[ply];
+    ordered.clear();
     for (Move m : moves) {
       int royals = 0;
       int gain = captureGain(s, m, royals);
-      if (royals && royals == s.royals[!s.pos.sideToMove]) return Win - ply - 1;
-      if (frontier) continue;
+      if (royals && royals == s.royals[!us]) return Win - ply - 1;
       if (!threatenedRoyal && !small && !gain && !m.promote) continue;
       int promo = promotionGain(s, m);
       // Delta & SEE pruning in quiescence when not in check or bare-king endgame.
       if (!threatenedRoyal && !small && !m.promote) {
-        if (standPat + gain + 220 < alpha) continue;
-        if (!seeGe(s, m, gain, 0)) continue;
+        if (standPat + gain + P.qDeltaMargin < alpha) continue;
+        if (!seeGe(s, m, gain, P.qSeeMargin)) continue;
       }
-      int rank = gain ? 16 * gain - material(roleOf(s.pos.at(m.from))) : 0;
+      Role movedRole = roleOf(s.pos.at(m.from));
+      int rank = gain ? (16 * gain - material(movedRole) + int(capHistory[us][movedRole][m.to]) / 8) : 0;
       rank += promo;
       if (sameMove(m, ttMove)) rank += 1000000;
       ordered.push_back({m, rank, gain, promo, true});
     }
-    if (frontier) return s.eval(true);
 
     std::stable_sort(ordered.begin(), ordered.end(),
                      [](const Candidate& a, const Candidate& b) { return a.rank > b.rank; });
 
     Move bestMove{};
-    for (const auto& c : ordered) {
-      Undo u = s.make(c.move);
+    for (size_t idx = 0; idx < ordered.size(); ++idx) {
+      const Move mv = ordered[idx].move;
+      Undo u = s.make(mv);
       int v;
       try {
         v = -qsearch(s, qply + 1, ply + 1, -beta, -alpha, pvNode);
@@ -290,7 +329,7 @@ struct Worker {
       s.undo(u);
       if (v > best) {
         best = v;
-        bestMove = c.move;
+        bestMove = mv;
         if (best > alpha) {
           alpha = best;
           if (alpha >= beta || best == Win - ply - 1) break;
@@ -305,18 +344,26 @@ struct Worker {
   }
 
   int negamax(State& s, int depth, int ply, int alpha, int beta, bool prevNull, Move prevMove,
-              Move* principal, const std::vector<Move>* allowedRootMoves = nullptr) {
+              Move* principal, const std::vector<Move>* allowedRootMoves = nullptr,
+              Move excludedMove = Move{}) {
     if (depth <= 0 || ply >= MaxPly - 2) {
       return qsearch(s, 0, ply, alpha, beta, alpha + 1 < beta);
     }
     countNode();
 
+    const Color us = s.pos.sideToMove;
     const bool rootNode = (ply == 0);
     const bool pvNode = (alpha + 1 < beta) || rootNode;
+    const bool hasExcluded = excludedMove.from >= 0;
 
-    std::vector<Move> moves = allowedRootMoves ? *allowedRootMoves : generateLegal(s.pos);
+    auto& moves = moveBuf[ply];
+    if (allowedRootMoves) {
+      moves = *allowedRootMoves;
+    } else {
+      generateLegalInto(s.pos, moves);
+    }
     auto end = s.status(!moves.empty());
-    if (end.end != GameEnd::Playing) return terminalScore(end, s.pos.sideToMove, ply);
+    if (end.end != GameEnd::Playing) return terminalScore(end, us, ply);
     if (!rootNode && isRepetition(s, ply)) return 0;
 
     // Mate-distance pruning.
@@ -327,11 +374,12 @@ struct Worker {
     }
 
     const int originalAlpha = alpha;
-    const bool useTT = !allowedRootMoves && s.pos.moveNumber < 980;
+    const bool useTT = !allowedRootMoves && !hasExcluded && s.pos.moveNumber < 980;
     const uint64_t ttKey = s.key;
     Move ttMove = principal ? *principal : Move{};
+    TTProbe ttp{};
     if (useTT) {
-      TTProbe ttp = tt.probe(ttKey, ply);
+      ttp = tt.probe(ttKey, ply);
       if (ttp.hit) {
         if (ttp.move.from >= 0) ttMove = ttp.move;
         if (!pvNode && ttp.depth >= depth) {
@@ -344,25 +392,33 @@ struct Worker {
       }
     }
 
+    const SearchParams& P = limits.params;
     const bool small = s.live[0] <= 2 || s.live[1] <= 2;
-    const bool inChk = inCheck(s.pos, s.pos.sideToMove);
+    const bool inChk = inCheck(s.pos, us);
     // Check extension (bounded by ply).
     if (inChk && !rootNode && ply < MaxPly - 4) ++depth;
+    // Internal Iterative Reductions (IIR) when no TT move is available at sufficient depth.
+    else if (!rootNode && !hasExcluded && !inChk && depth >= P.iirMinDepth && ttMove.from < 0) {
+      --depth;
+    }
 
     int staticEval = inChk ? -Inf : s.eval(false);
     evalStack[ply] = staticEval;
     const bool improving = !inChk && ply >= 2 && evalStack[ply - 2] > -Inf && staticEval > evalStack[ply - 2];
 
     // Reverse Futility Pruning (static null move) on non-PV, non-check, non-endgame nodes.
-    if (!pvNode && !inChk && !small && depth <= 6 && beta < 25000 && beta > -25000) {
-      int margin = (85 - 15 * improving) * depth;
+    if (!pvNode && !hasExcluded && !inChk && !small && depth <= P.rfpMaxDepth &&
+        beta < 25000 && beta > -25000) {
+      int margin = std::max(10, P.rfpMargin - P.rfpImpMargin * int(improving)) * depth;
       if (staticEval - margin >= beta) return staticEval;
     }
 
     // Null-Move Pruning (strictly guarded for Chu Shogi lion-immunity and bare-king zugzwang).
-    if (!pvNode && !inChk && !prevNull && depth >= 3 && s.pos.lastLionCapture < 0 &&
+    bool mateThreat = false;
+    if (!pvNode && !hasExcluded && !inChk && !prevNull && depth >= 3 && s.pos.lastLionCapture < 0 &&
         s.live[0] > 4 && s.live[1] > 4 && staticEval >= beta && beta < 25000) {
-      int R = 3 + depth / 4 + std::min(3, (staticEval - beta) / 250);
+      int R = P.nmpBase + depth / std::max(1, P.nmpDepthDiv) +
+              std::min(3, (staticEval - beta) / std::max(20, P.nmpEvalDiv));
       NullUndo nu = s.makeNull();
       int v;
       try {
@@ -373,14 +429,15 @@ struct Worker {
       }
       s.undoNull(nu);
       if (v >= beta) return v >= 25000 ? beta : v;
+      if (v <= -25000) mateThreat = true;
     }
 
-    const Color us = s.pos.sideToMove;
     const Move cm = (prevMove.from >= 0 && prevMove.to >= 0) ? counterMove[!us][prevMove.from][prevMove.to] : Move{};
 
-    std::vector<Candidate> ordered;
-    ordered.reserve(moves.size());
+    auto& ordered = candBuf[ply];
+    ordered.clear();
     for (Move m : moves) {
+      if (hasExcluded && sameMove(m, excludedMove)) continue;
       int royals = 0;
       int gain = captureGain(s, m, royals);
       if (royals && royals == s.royals[!us]) {
@@ -394,7 +451,8 @@ struct Worker {
         rank = 2000000;
       } else if (gain || m.promote) {
         seeOk = seeGe(s, m, gain, 0);
-        int mvv = 16 * gain - material(roleOf(s.pos.at(m.from))) + promo;
+        Role movedRole = roleOf(s.pos.at(m.from));
+        int mvv = 16 * gain - material(movedRole) + promo + int(capHistory[us][movedRole][m.to]) / 8;
         rank = seeOk ? (1000000 + mvv) : (-1000000 + mvv);
       } else if (sameMove(m, killers[ply][0])) {
         rank = 900000;
@@ -407,47 +465,78 @@ struct Worker {
       }
       ordered.push_back({m, rank, gain, promo, seeOk});
     }
+    if (ordered.empty()) return hasExcluded ? alpha : terminalScore(s.status(false), us, ply);
+
     std::stable_sort(ordered.begin(), ordered.end(),
                      [](const Candidate& a, const Candidate& b) { return a.rank > b.rank; });
+
+    // Copy candidates to a small local view only if singular extension recurses at this ply;
+    // otherwise iterating `ordered` by index is safe because child calls use ply + 1.
+    const bool canSingular = !rootNode && !hasExcluded && depth >= P.seMinDepth && ttp.hit &&
+                             ttp.depth >= depth - 3 &&
+                             (ttp.bound == BoundLower || ttp.bound == BoundExact) &&
+                             std::abs(ttp.score) < 25000 && ttMove.from >= 0 && ply < MaxPly - 6;
 
     int best = -Inf;
     Move bestMove{};
     Move quietTried[64];
     int quietCount = 0;
+    struct CapRec { Move m; Role r; };
+    CapRec capTried[32];
+    int capCount = 0;
     int movesSearched = 0;
 
-    for (const auto& c : ordered) {
+    for (size_t idx = 0; idx < ordered.size(); ++idx) {
+      const Candidate c = ordered[idx];
       const bool isQuiet = (c.gain == 0 && !c.move.promote);
       const bool isSpecial = sameMove(c.move, ttMove) || sameMove(c.move, killers[ply][0]) ||
                              sameMove(c.move, killers[ply][1]) || sameMove(c.move, cm);
 
       // Late Move Pruning & Futility Pruning for late quiet moves at shallow depth.
-      if (!rootNode && !pvNode && !inChk && !small && isQuiet && !isSpecial && best > -25000) {
+      if (!rootNode && !pvNode && !hasExcluded && !inChk && !small && !mateThreat &&
+          isQuiet && !isSpecial && best > -25000) {
         if (depth <= 3) {
-          int lmpLimit = (6 + 4 * depth * depth) / (2 - improving);
+          int lmpLimit = (P.lmpBase + P.lmpMul * depth * depth) / (2 - int(improving));
           if (movesSearched >= lmpLimit) continue;
-          if (staticEval + 120 * depth + 100 <= alpha) continue;
+          if (staticEval + P.futilityMul * depth + P.futilityBase <= alpha) continue;
         }
       }
 
+      // Singular Extension check for the TT move at high depth.
+      int ext = 0;
+      if (canSingular && idx == 0 && sameMove(c.move, ttMove)) {
+        const int sBeta = std::max(-24000, ttp.score - 2 * depth);
+        // Save ordered[idx..] before same-ply verification search reuses moveBuf[ply]/candBuf[ply].
+        std::vector<Candidate> savedOrdered = ordered;
+        int sVal = negamax(s, (depth - 1) / 2, ply, sBeta - 1, sBeta, false, prevMove,
+                           nullptr, nullptr, c.move);
+        ordered = std::move(savedOrdered);
+        if (sVal < sBeta) ext = 1;
+      }
+
+      const Role movedRole = roleOf(s.pos.at(c.move.from));
       Undo u = s.make(c.move);
-      const bool givesChk = isQuiet && depth >= 3 && inCheck(s.pos, s.pos.sideToMove);
+      const bool givesChk = depth >= 3 && inCheck(s.pos, s.pos.sideToMove);
       int v;
       try {
-        int newDepth = depth - 1;
+        const int newDepth = depth - 1 + ext;
         if (movesSearched == 0 || !limits.pvs) {
           v = -negamax(s, newDepth, ply + 1, -beta, -alpha, false, c.move, nullptr);
         } else {
-          // Late Move Reductions on late quiet non-checking moves.
+          // Late Move Reductions on late quiet non-checking moves and losing captures.
           int r = 0;
-          if (depth >= 3 && movesSearched >= 3 && isQuiet && !inChk && !givesChk) {
-            r = kLMR.table[std::min(depth, 63)][std::min(movesSearched, 63)];
-            if (!pvNode) ++r;
-            if (isSpecial) --r;
-            int h = int(history[us][c.move.from][c.move.to]);
-            if (h > 4000) --r;
-            else if (h < -4000) ++r;
-            r = std::clamp(r, 0, newDepth - 1);
+          if (depth >= 3 && movesSearched >= 3 && !inChk && !givesChk) {
+            if (isQuiet) {
+              r = lmr.table[std::min(depth, 63)][std::min(movesSearched, 63)];
+              if (!pvNode) ++r;
+              if (!improving && !pvNode) ++r;
+              if (isSpecial || mateThreat) --r;
+              int h = int(history[us][c.move.from][c.move.to]);
+              r -= h / std::max(500, P.histLmrDiv);
+              r = std::clamp(r, 0, std::max(0, newDepth - 1));
+            } else if (!c.seeOk && !c.move.promote && !mateThreat && depth >= 4) {
+              r = std::min(2, std::max(0, newDepth - 1));
+            }
           }
           v = -negamax(s, newDepth - r, ply + 1, -alpha - 1, -alpha, false, c.move, nullptr);
           if (r > 0 && v > alpha) {
@@ -471,6 +560,7 @@ struct Worker {
         if (best > alpha) {
           alpha = best;
           if (alpha >= beta || best == Win - ply - 1) {
+            const int bonus = std::min(1600, depth * depth * 16);
             if (isQuiet) {
               if (!sameMove(killers[ply][0], c.move)) {
                 killers[ply][1] = killers[ply][0];
@@ -479,10 +569,14 @@ struct Worker {
               if (prevMove.from >= 0 && prevMove.to >= 0) {
                 counterMove[!us][prevMove.from][prevMove.to] = c.move;
               }
-              int bonus = std::min(1600, depth * depth * 16);
               updateHistory(us, c.move, bonus);
               for (int qi = 0; qi < quietCount; ++qi) {
                 updateHistory(us, quietTried[qi], -(bonus / 2));
+              }
+            } else if (c.gain > 0) {
+              updateCapHistory(us, movedRole, c.move, bonus);
+              for (int ci = 0; ci < capCount; ++ci) {
+                updateCapHistory(us, capTried[ci].r, capTried[ci].m, -(bonus / 2));
               }
             }
             break;
@@ -490,6 +584,7 @@ struct Worker {
         }
       }
       if (isQuiet && quietCount < 64) quietTried[quietCount++] = c.move;
+      else if (c.gain > 0 && capCount < 32) capTried[capCount++] = {c.move, movedRole};
     }
 
     if (useTT) {
@@ -526,7 +621,7 @@ struct Worker {
     if (d < 4 || std::abs(prevScore) > 20000) {
       return negamax(s, d, 0, -Inf, Inf, false, Move{}, &pv, allowed);
     }
-    int delta = 40;
+    int delta = std::max(10, limits.params.aspDelta);
     int alpha = std::max(-Inf, prevScore - delta);
     int beta = std::min(Inf, prevScore + delta);
     while (true) {
@@ -654,8 +749,11 @@ Result Search::run(State& s, Limits limits) {
     return empty;
   }
 
+  LMRTable lmrTbl;
+  lmrTbl.init(limits.params.lmrBase, limits.params.lmrDiv);
+
   std::atomic<bool> smpStop{false};
-  Worker mainW(stop_, smpStop, tt_, limits, deadline, /*mainThread=*/true);
+  Worker mainW(stop_, smpStop, tt_, limits, lmrTbl, deadline, /*mainThread=*/true);
   mainW.rootHistSize = s.history.size();
   mainW.result.move = moves.front();
 
@@ -675,7 +773,7 @@ Result Search::run(State& s, Limits limits) {
       for (Move m : moves) {
         mainW.countNode();
         auto u = s.make(m);
-        auto child = s.status(!generateLegal(s.pos).empty());
+        auto child = s.status(hasLegalMove(s.pos));
         s.undo(u);
         if (child.winner == s.pos.sideToMove) {
           mainW.result.move = m;
@@ -696,7 +794,7 @@ Result Search::run(State& s, Limits limits) {
         mainW.sharedNodes = &sharedTotal;
       }
       for (int tid = 1; tid <= nHelpers; ++tid) {
-        auto hw = std::make_unique<Worker>(stop_, smpStop, tt_, limits, deadline, /*mainThread=*/false);
+        auto hw = std::make_unique<Worker>(stop_, smpStop, tt_, limits, lmrTbl, deadline, /*mainThread=*/false);
         hw->rootHistSize = s.history.size();
         if (limits.nodes) hw->sharedNodes = &sharedTotal;
         Worker* ptr = hw.get();

@@ -11,6 +11,27 @@ namespace chu::ab {
 constexpr int Win = 30000;
 constexpr int MaxPly = 128;
 
+struct SearchParams {
+  int rfpMargin = 85;
+  int rfpImpMargin = 15;
+  int rfpMaxDepth = 6;
+  int nmpBase = 3;
+  int nmpDepthDiv = 4;
+  int nmpEvalDiv = 250;
+  int lmrBase = 75;       // hundredths (0.75)
+  int lmrDiv = 225;       // hundredths (2.25)
+  int futilityMul = 120;
+  int futilityBase = 100;
+  int lmpBase = 6;
+  int lmpMul = 4;
+  int qDeltaMargin = 220;
+  int qSeeMargin = 0;
+  int aspDelta = 40;
+  int iirMinDepth = 4;
+  int seMinDepth = 8;
+  int histLmrDiv = 4000;
+};
+
 struct Limits {
   int depth = 64, qdepth = 6;
   int64_t nodes = 0, ms = -1, softMs = -1;
@@ -18,6 +39,7 @@ struct Limits {
   int threads = 1;
   bool fastQLeaf = false;
   int rootGuardNodes = 0;  // Per proposed move, zero disables the three-ply guard.
+  SearchParams params{};
 };
 
 struct Result {

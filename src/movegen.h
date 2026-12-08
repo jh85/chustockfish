@@ -36,6 +36,13 @@ namespace chu {
 // All legal moves for the side to move, under pos.rules.
 std::vector<Move> generateLegal(const Position& pos);
 
+// Same as generateLegal, appending into a reusable caller-owned buffer.
+void generateLegalInto(const Position& pos, std::vector<Move>& out);
+
+// Legal tactical moves only (captures on mid/to, or promotions), appending
+// into a reusable caller-owned buffer. Exact subset of generateLegal.
+void generateTacticalInto(const Position& pos, std::vector<Move>& out);
+
 // Same as !generateLegal(pos).empty(), stopping at the first legal move.
 bool hasLegalMove(const Position& pos);
 

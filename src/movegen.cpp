@@ -59,7 +59,7 @@ bool counterStrikeBanned(const Position& pos, int from, int sq) {
     return true;
 }
 
-template <RuleSet R, bool FirstOnly>
+template <RuleSet R, bool FirstOnly, bool TacticalOnly>
 bool generate(const Position& pos, std::vector<Move>& out) {
   const Color us = pos.sideToMove;
   const Color them = !us;
@@ -70,6 +70,7 @@ bool generate(const Position& pos, std::vector<Move>& out) {
     const Role role = roleOf(pc);
     const RoleMoves& rm = roleMoves()[role];
     const bool lion = isLion(role);
+    const bool canProm = promoteRole(role) >= 0;
 
     auto keepSingle = [&](int d) {
       if (lion) {
@@ -82,12 +83,21 @@ bool generate(const Position& pos, std::vector<Move>& out) {
       }
       return !counterStrikeBanned<R>(pos, s, d);
     };
-    auto emitSingle = [&](int d) {
+    auto emitSingle = [&](int d, bool cap) {
+      if constexpr (TacticalOnly) {
+        if (!cap) {
+          if (!canProm || !mayPromote<R>(role, us, s, d, false)) return false;
+          if constexpr (FirstOnly) return true;
+          out.push_back({static_cast<int16_t>(s), kNoSquare,
+                         static_cast<int16_t>(d), true});
+          return false;
+        }
+      }
       if (!keepSingle(d)) return false;
       if constexpr (FirstOnly) return true;
       out.push_back({static_cast<int16_t>(s), kNoSquare,
                      static_cast<int16_t>(d), false});
-      if (mayPromote<R>(role, us, s, d, pos.board[d] != 0))
+      if (canProm && mayPromote<R>(role, us, s, d, cap))
         out.push_back({static_cast<int16_t>(s), kNoSquare,
                        static_cast<int16_t>(d), true});
       return false;
@@ -95,30 +105,35 @@ bool generate(const Position& pos, std::vector<Move>& out) {
 
     // Direct moves (steps and jumps).
     // Only lion-power pieces revisit the direct destinations on a second step.
-    std::array<int, kSquares> shortDests;
+    std::array<int, 24> shortDests;
     int directCount = 0;
+    const int sx = sqX(s), sy = sqY(s);
     for (Dir d : rm.direct) {
       Dir p = physical(d, us);
-      int x = sqX(s) + p.dx, y = sqY(s) + p.dy;
+      int x = sx + p.dx, y = sy + p.dy;
       if (!onBoard(x, y)) continue;
       int t = makeSq(x, y);
       uint8_t occ = pos.board[t];
       if (!occ || colorOf(occ) != us) {
-        if (emitSingle(t)) return true;
+        if (emitSingle(t, occ != 0)) return true;
         if (hasLionPower(role)) shortDests[directCount++] = t;
       }
     }
     // Sliding moves.
     for (Dir d : rm.proj) {
       Dir u = physical(d, us);
-      int x = sqX(s) + u.dx, y = sqY(s) + u.dy;
+      int x = sx + u.dx, y = sy + u.dy;
       while (onBoard(x, y)) {
         int t = makeSq(x, y);
         uint8_t occ = pos.board[t];
         if (!occ) {
-          if (emitSingle(t)) return true;
+          if constexpr (!TacticalOnly) {
+            if (emitSingle(t, false)) return true;
+          } else if (canProm) {
+            if (emitSingle(t, false)) return true;
+          }
         } else {
-          if (colorOf(occ) != us && emitSingle(t)) return true;
+          if (colorOf(occ) != us && emitSingle(t, true)) return true;
           break;
         }
         x += u.dx;
@@ -135,21 +150,21 @@ bool generate(const Position& pos, std::vector<Move>& out) {
     for (int i = 0; i < directCount; ++i) {
       int ms = shortDests[i];
       if (dist(s, ms) != 1) continue;  // first step must be adjacent
-      // R-L4 (delta row 2): the ban covers every step of a double move. A
-      // horned falcon or soaring eagle that may not take the lion on the mid
-      // square has no move through it, as in lishogi since scalashogi
-      // fcf0664 ("Prevent illegal lion recapture in midstep", 2026-10-23;
-      // before it, lishogi tested only the destination). A lion may always
-      // take an adjacent lion.
       if (!lion && counterStrikeBanned<R>(pos, s, ms)) continue;
+      const uint8_t midOcc = pos.board[ms];
       // Returning to the origin (igui after a capture, or jitto pass) is
       // always included once the mid step itself is playable.
-      out.push_back({static_cast<int16_t>(s), static_cast<int16_t>(ms),
-                     static_cast<int16_t>(s), false});
+      if (!TacticalOnly || midOcc != 0) {
+        out.push_back({static_cast<int16_t>(s), static_cast<int16_t>(ms),
+                       static_cast<int16_t>(s), false});
+      }
       for (int j = 0; j < directCount; ++j) {
         int d = shortDests[j];
         if (dist(d, ms) != 1) continue;
         const uint8_t occ = pos.board[d];
+        if constexpr (TacticalOnly) {
+          if (!midOcc && !occ) continue;
+        }
         if (lion) {
           if (!occ) {
             out.push_back({static_cast<int16_t>(s), static_cast<int16_t>(ms),
@@ -163,7 +178,6 @@ bool generate(const Position& pos, std::vector<Move>& out) {
             continue;
           }
           // Capturing a non-adjacent enemy lion.
-          const uint8_t midOcc = pos.board[ms];
           const bool midSubstantial =
               midOcc && roleOf(midOcc) != Pawn && roleOf(midOcc) != GoBetween;
           if (midSubstantial ||
@@ -186,17 +200,29 @@ bool generate(const Position& pos, std::vector<Move>& out) {
 
 }  // namespace
 
+void generateLegalInto(const Position& pos, std::vector<Move>& out) {
+  out.clear();
+  if (pos.rules == RuleSet::JCSA) generate<RuleSet::JCSA, false, false>(pos, out);
+  else generate<RuleSet::Lishogi, false, false>(pos, out);
+}
+
+void generateTacticalInto(const Position& pos, std::vector<Move>& out) {
+  out.clear();
+  if (pos.rules == RuleSet::JCSA) generate<RuleSet::JCSA, false, true>(pos, out);
+  else generate<RuleSet::Lishogi, false, true>(pos, out);
+}
+
 std::vector<Move> generateLegal(const Position& pos) {
   std::vector<Move> moves;
-  if (pos.rules == RuleSet::JCSA) generate<RuleSet::JCSA, false>(pos, moves);
-  else generate<RuleSet::Lishogi, false>(pos, moves);
+  moves.reserve(128);
+  generateLegalInto(pos, moves);
   return moves;
 }
 
 bool hasLegalMove(const Position& pos) {
   std::vector<Move> unused;
-  return pos.rules == RuleSet::JCSA ? generate<RuleSet::JCSA, true>(pos, unused)
-                                    : generate<RuleSet::Lishogi, true>(pos, unused);
+  return pos.rules == RuleSet::JCSA ? generate<RuleSet::JCSA, true, false>(pos, unused)
+                                    : generate<RuleSet::Lishogi, true, false>(pos, unused);
 }
 
 bool isLegal(const Position& pos, const Move& m) {

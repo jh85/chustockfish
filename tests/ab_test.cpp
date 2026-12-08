@@ -18,11 +18,25 @@ Position parse(const std::string& text) {
 void checkLeafPredicates(const Position& pos, const std::vector<Move>& moves) {
   assert(hasLegalMove(pos) == !moves.empty());
   const bool royalAttacked = inCheck(pos, !pos.sideToMove);
+  std::vector<Move> expectedTac;
   for (Move m : moves) {
+    bool isCap = false;
     for (int sq : {m.mid, m.to}) {
-      if (sq != kNoSquare && sq != m.from && pos.at(sq) && isRoyal(roleOf(pos.at(sq))))
-        assert(royalAttacked);
+      if (sq != kNoSquare && sq != m.from && pos.at(sq)) {
+        isCap = true;
+        if (isRoyal(roleOf(pos.at(sq)))) assert(royalAttacked);
+      }
     }
+    if (isCap || m.promote) expectedTac.push_back(m);
+  }
+  std::vector<Move> gotTac;
+  generateTacticalInto(pos, gotTac);
+  assert(gotTac.size() == expectedTac.size());
+  for (size_t i = 0; i < expectedTac.size(); ++i) {
+    assert(gotTac[i].from == expectedTac[i].from &&
+           gotTac[i].mid == expectedTac[i].mid &&
+           gotTac[i].to == expectedTac[i].to &&
+           gotTac[i].promote == expectedTac[i].promote);
   }
 }
 void check(const State& state, const Position& ref) {
@@ -285,6 +299,78 @@ int main(int argc, char** argv) {
           s.undo(u1b);
           slazy.undo(u2b);
         }
+        s.undo(u1);
+        slazy.undo(u2);
+      }
+    }
+  }
+  {
+    // Verify CHUNN010: 18 horizontally-mirrored 2x2 King buckets + 32 tactical aux
+    // features/persp + 8 layer stacks (incremental, lazy stack, color-swap & H-mirror symmetry).
+    Network v10;
+    v10.dualNet = true;
+    v10.halfWidth = HalfWide;
+    v10.width = 2 * HalfWide;
+    v10.kingBuckets = 18;
+    v10.auxPerPersp = DualAuxPerPersp;
+    v10.dualL1 = 16;
+    v10.dualL2 = 16;
+    v10.layerStacks = 8;
+    const size_t rows = size_t(v10.kingBuckets) * size_t(DualBaseFeatures);
+    const size_t l1In = size_t(2 * HalfWide + 2 * DualAuxPerPersp);
+    v10.ftWeights.resize(rows * size_t(HalfWide));
+    v10.ftPsqt.resize(rows);
+    v10.dualL1Weights.resize(size_t(v10.layerStacks) * size_t(v10.dualL1) * l1In);
+    v10.dualL1Bias.resize(size_t(v10.layerStacks) * size_t(v10.dualL1));
+    v10.dualL2Weights.resize(size_t(v10.layerStacks) * size_t(v10.dualL2) * size_t(v10.dualL1));
+    v10.dualL2Bias.resize(size_t(v10.layerStacks) * size_t(v10.dualL2));
+    v10.dualOutWeights.resize(size_t(v10.layerStacks) * size_t(v10.dualL2));
+    v10.dualOutBias.resize(v10.layerStacks);
+    std::mt19937 vrng(202610);
+    for (auto& w : v10.ftWeights) w = int16_t(int(vrng() % 65) - 32);
+    for (int i = 0; i < HalfWide; ++i) v10.ftBias[i] = int16_t(int(vrng() % 65) - 32);
+    for (auto& p : v10.ftPsqt) p = int32_t(int(vrng() % 2001) - 1000);
+    for (auto& w : v10.dualL1Weights) w = int8_t(int(vrng() % 65) - 32);
+    for (auto& b : v10.dualL1Bias) b = int32_t(int(vrng() % 4001) - 2000);
+    for (auto& w : v10.dualL2Weights) w = int8_t(int(vrng() % 65) - 32);
+    for (auto& b : v10.dualL2Bias) b = int32_t(int(vrng() % 4001) - 2000);
+    for (auto& w : v10.dualOutWeights) w = int16_t(int(vrng() % 2001) - 1000);
+    for (auto& b : v10.dualOutBias) b = int32_t(int(vrng() % 20001) - 10000);
+
+    auto mirrorPosH = [](const Position& src) {
+      Position dst = src;
+      dst.board.fill(0);
+      for (int sq = 0; sq < kSquares; ++sq) {
+        if (src.board[sq]) dst.board[makeSq(11 - sqX(sq), sqY(sq))] = src.board[sq];
+      }
+      if (src.lastLionCapture >= 0) {
+        dst.lastLionCapture = makeSq(11 - sqX(src.lastLionCapture), sqY(src.lastLionCapture));
+      }
+      return dst;
+    };
+
+    for (const char* sfen : {
+           kStartSfen,
+           "p11/12/12/12/4+e7/5k6/6N5/12/12/12/12/5K6 b - 1",  // King on file 6/7 boundary (x=5/6)!
+           "+B3+O7/4+X1t5/6k5/5tg1s3/12/11+L/7P4/5P6/3P2M3P1/12/3ST1E1T3/2C1GK1GSC2 w - 246"
+         }) {
+      Position pos = parse(sfen);
+      State s(pos, {}, &v10);
+      State sf(pos.flipped(), {}, &v10);
+      State sh(mirrorPosH(pos), {}, &v10);
+      assert(s.eval() == sf.eval());  // Exact color-swap symmetry.
+      assert(s.eval() == sh.eval());  // Exact horizontal-mirror symmetry (HalfKAv2_hm + aux)!
+      DualAccStack dstack;
+      dstack.reset(s.dualAcc);
+      State slazy(pos, {}, &v10);
+      slazy.dualStack = &dstack;
+      auto moves = generateLegal(pos);
+      for (Move m : moves) {
+        roundTrip(s, m);
+        auto u1 = s.make(m);
+        auto u2 = slazy.make(m);
+        assert(slazy.eval(true) == s.eval());
+        assert(slazy.eval(false) == s.eval());
         s.undo(u1);
         slazy.undo(u2);
       }

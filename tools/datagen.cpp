@@ -6,6 +6,15 @@
 //     Output TSV per input SFEN:
 //       qscore \t pv_len \t leaf_terminal \t leaf_incheck \t leaf_mat \t leaf_sfen
 //
+//   chustockfish-datagen pvleaf NET DEPTH QDEPTH NODELIMIT < sfens.txt
+//     Runs Search::run (nodes=NODELIMIT, depth=DEPTH, qdepth=QDEPTH), follows
+//     greedy search PV up to DEPTH plies, then resolves QDEPTH leaf.
+//     Output TSV per input SFEN:
+//       root_cp \t pv_plies \t q_len \t leaf_terminal \t leaf_incheck \t leaf_mat \t root_move \t leaf_sfen
+//
+//   chustockfish-datagen aux OUT_BIN < sfens.txt
+//     Writes N * 64 uint8_t bytes (aux[stm] || aux[nstm]) for CHUNN010 fast encoding.
+//
 //   chustockfish-datagen selfplay NET GAMES SEED NODES QDEPTH RANDOM_PLIES [SAMPLE_MOD [SIBLING_MOD]]
 //     Plays GAMES lishogi-rules self-play games and emits:
 //       L \t game_id \t ply \t search_cp_leaf \t z_leaf \t pv_len \t leaf_mat \t leaf_sfen
@@ -21,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -74,38 +84,56 @@ int qsearchPV(State& s, int depth, int ply, int alpha, int beta, int qdepth,
   pv.clear();
   ++nodes;
   if (nodeLimit > 0 && nodes > nodeLimit) return s.eval();
-  const bool frontier = -depth >= qdepth;
-  auto moves = generateLegal(s.pos);
-  auto end = s.status(!moves.empty());
-  if (end.end != GameEnd::Playing) return terminalScore(end, s.pos.sideToMove, ply);
+  const Color us = s.pos.sideToMove;
+  auto end = s.status(hasLegalMove(s.pos));
+  if (end.end != GameEnd::Playing) return terminalScore(end, us, ply);
   if (s.drawnByHistory()) return 0;
 
+  const bool frontier = -depth >= qdepth;
+  if (frontier) {
+    if (!inCheck(s.pos, !us)) return s.eval();
+    std::vector<Move> tac;
+    generateTacticalInto(s.pos, tac);
+    for (Move m : tac) {
+      int royals = 0;
+      captureGain(s, m, royals);
+      if (royals && royals == s.royals[!us]) {
+        pv.push_back(m);
+        return Win - ply - 1;
+      }
+    }
+    return s.eval();
+  }
+
   const bool small = s.live[0] <= 2 || s.live[1] <= 2;
-  const bool threatenedRoyal = !frontier && inCheck(s.pos, s.pos.sideToMove);
+  const bool threatenedRoyal = inCheck(s.pos, us);
+  int best = -Inf;
+  if (!threatenedRoyal && !small) {
+    best = s.eval();
+    alpha = std::max(alpha, best);
+    if (alpha >= beta) return best;
+  }
+
+  std::vector<Move> moves;
+  if (!threatenedRoyal && !small) generateTacticalInto(s.pos, moves);
+  else generateLegalInto(s.pos, moves);
 
   std::vector<Candidate> ordered;
+  ordered.reserve(moves.size());
   for (Move m : moves) {
     int royals = 0;
     int gain = captureGain(s, m, royals);
-    if (royals && royals == s.royals[!s.pos.sideToMove]) {
+    if (royals && royals == s.royals[!us]) {
       pv.push_back(m);
       return Win - ply - 1;
     }
-    if (frontier || (!threatenedRoyal && !small && !gain && !m.promote)) continue;
+    if (!threatenedRoyal && !small && !gain && !m.promote) continue;
     int rank = gain ? 16 * gain - material(roleOf(s.pos.at(m.from))) : 0;
     if (m.promote) {
       rank += material(static_cast<Role>(promoteRole(roleOf(s.pos.at(m.from))))) -
               material(roleOf(s.pos.at(m.from)));
     }
     ordered.push_back({m, rank});
-  }
-  if (frontier) return s.eval();
-
-  int best = -Inf;
-  if (!threatenedRoyal && !small) {
-    best = s.eval();
-    alpha = std::max(alpha, best);
-    if (alpha >= beta) return best;
   }
   std::stable_sort(ordered.begin(), ordered.end(),
                    [](const Candidate& a, const Candidate& b) { return a.rank > b.rank; });
@@ -205,6 +233,70 @@ int main(int argc, char** argv) try {
       auto r = extractQLeaf(pos, net.get(), qdepth, nodeLimit);
       std::cout << r.qscore << '\t' << r.pvLen << '\t' << int(r.terminal) << '\t'
                 << int(r.inCheckStm) << '\t' << r.leafMat << '\t' << r.leafSfen << '\n';
+    }
+    return 0;
+  }
+
+  if (mode == "aux") {
+    if (argc != 3) throw std::runtime_error("aux requires: OUT_BIN");
+    std::ofstream out(argv[2], std::ios::binary);
+    if (!out) throw std::runtime_error("failed to open output: " + std::string(argv[2]));
+    uint8_t aux[2][DualAuxPerPersp];
+    for (std::string line; std::getline(std::cin, line);) {
+      if (line.empty()) continue;
+      std::string sfen = line.substr(0, line.find('\t'));
+      Position pos;
+      if (!parseSfen(sfen, pos)) throw std::runtime_error("invalid SFEN: " + sfen);
+      computeDualAux(pos, aux);
+      const int stm = int(pos.sideToMove);
+      out.write(reinterpret_cast<const char*>(aux[stm]), DualAuxPerPersp);
+      out.write(reinterpret_cast<const char*>(aux[1 - stm]), DualAuxPerPersp);
+    }
+    return 0;
+  }
+
+  if (mode == "pvleaf") {
+    if (argc != 6) throw std::runtime_error("pvleaf requires: NET DEPTH QDEPTH NODELIMIT");
+    auto net = loadNet(argv[2]);
+    int pvDepth = std::max(1, std::stoi(argv[3]));
+    int qdepth = std::stoi(argv[4]);
+    int64_t nodeLimit = std::stoll(argv[5]);
+    std::atomic<bool> stop{false};
+    Search search(stop, 32);
+    for (std::string line; std::getline(std::cin, line);) {
+      if (line.empty()) continue;
+      std::string sfen = line.substr(0, line.find('\t'));
+      Position pos;
+      if (!parseSfen(sfen, pos)) throw std::runtime_error("invalid SFEN: " + sfen);
+      Position cur = pos;
+      std::vector<uint64_t> hist;
+      int rootCp = 0;
+      Move rootMove{};
+      int pliesFollowed = 0;
+      for (int p = 0; p < pvDepth; ++p) {
+        State st(cur, hist, net.get(), 2);
+        auto end = st.status(hasLegalMove(cur));
+        if (end.end != GameEnd::Playing || st.drawnByHistory()) break;
+        Limits lim;
+        lim.depth = std::max(1, pvDepth - p);
+        lim.nodes = std::max<int64_t>(1000, nodeLimit / (p == 0 ? 1 : 2));
+        lim.qdepth = std::min(qdepth, 4);
+        lim.threads = 1;
+        auto res = search.run(st, lim);
+        if (p == 0) {
+          rootCp = res.score;
+          rootMove = res.move;
+        }
+        if (res.move.from < 0 || std::abs(res.score) >= 24000) break;
+        hist.push_back(positionKey(cur));
+        cur.apply(res.move);
+        ++pliesFollowed;
+      }
+      auto ql = extractQLeaf(cur, net.get(), qdepth, 30000);
+      std::cout << rootCp << '\t' << pliesFollowed << '\t' << ql.pvLen << '\t'
+                << int(ql.terminal) << '\t' << int(ql.inCheckStm) << '\t'
+                << ql.leafMat << '\t' << (rootMove.from >= 0 ? moveToUsi(rootMove) : "resign")
+                << '\t' << ql.leafSfen << '\n';
     }
     return 0;
   }
